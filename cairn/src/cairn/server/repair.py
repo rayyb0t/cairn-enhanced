@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from cairn.server import db
+from cairn.server import db, repair_owner, repair_settings
 from cairn.server.models import IntentIssue
 from cairn.server.services import get_intent_timeout, utcnow
 
@@ -57,8 +57,9 @@ MIN_REVIEWABLE_WINDOW_SECONDS = 350
 DIGEST_TIME_MARGIN_SECONDS = 5
 # The CLI types whose runs have a session transcript to review (mock has none).
 REVIEWABLE_CLI_TYPES: frozenset[str] = frozenset({"claudecode", "codex", "pi"})
-# Used only to word extend decisions: nothing is extended in shadow mode.
-SLICE_SECONDS = 600
+# The default slice (O9), what one extension adds while CAIRN_REPAIR_SLICE_SECONDS is unset. The slice in force is
+# the start-up setting (repair_settings).
+SLICE_SECONDS = repair_settings.DEFAULT_SLICE_SECONDS
 
 # Liveness. Server-internal: reported nowhere.
 LAPSE_MIN_SECONDS = 60
@@ -70,10 +71,8 @@ LAPSE_EXEMPT_STATES: frozenset[str] = frozenset()
 # The states that the default GET /repair/runs listing shows. Every open run is "running" in Phase 2.
 LISTED_STATES: frozenset[str] = frozenset({"running"})
 
-# The shadow settings. Constants: no table holds them and no HTTP request can change them.
-SHADOW = True
-MAX_EXTENSIONS_PER_RUN = 0
-MAX_EXTENDED_RUNS = 0
+# Detach is Phase 4's: its limits are reported as 0. Apply mode, the slice and the extend limits are start-up
+# settings (repair_settings): no table holds them and no HTTP request can change them.
 MAX_DETACHED_PER_PROJECT = 0
 MAX_DETACHED_TOTAL = 0
 MAX_DETACHED_SECONDS = 0
@@ -110,12 +109,15 @@ def review_rules() -> dict[str, Any]:
 
 
 def settings_constants() -> dict[str, Any]:
-    """The constant part of GET /repair/settings: shadow on, the slice, and every action limit at 0."""
+    """Phase 2's part of GET /repair/settings, from the start-up settings: shadow, the configured slice, and the
+    effective limits, every one 0 in shadow mode; detach (Phase 4) is never on.
+    """
+    settings = repair_settings.current()
     return {
-        "shadow": SHADOW,
-        "slice_seconds": SLICE_SECONDS,
-        "max_extensions_per_run": MAX_EXTENSIONS_PER_RUN,
-        "max_extended_runs": MAX_EXTENDED_RUNS,
+        "shadow": settings.shadow,
+        "slice_seconds": settings.slice_seconds,
+        "max_extensions_per_run": settings.effective_max_extensions_per_run,
+        "max_extended_runs": settings.effective_max_extended_runs,
         "max_detached_per_project": MAX_DETACHED_PER_PROJECT,
         "max_detached_total": MAX_DETACHED_TOTAL,
         "max_detached_seconds": MAX_DETACHED_SECONDS,
@@ -262,11 +264,14 @@ def shortest_intent_timeout_since(heartbeat_at: object) -> int | None:
 
 
 def reset_memory() -> None:
-    """Forget what this server process keeps in memory, as a restart does: the agent's last poll and the
-    intent_timeouts the sweeps read. For tests, which start each server on a new database.
+    """Forget what this server process keeps in memory, as a restart does: the agent's last poll, the
+    intent_timeouts the sweeps read, the start-up settings and the owner code's state with its check's memory, which
+    the next lifespan reads again. For tests, which start each server on a new database.
     """
     _AGENT_POLLS.reset()
     _INTENT_TIMEOUTS.reset()
+    repair_settings.reset()
+    repair_owner.reset()
 
 
 # --------------------------------------------------------------------------- transactions
@@ -958,8 +963,9 @@ def record_agent_review(
         "model": model[:DISPLAY_MODEL_MAX_CHARS] if model is not None else None,
     }
     if body.decision == "extend":
-        stored["slice_seconds"] = SLICE_SECONDS
-        display["slice_seconds"] = SLICE_SECONDS
+        slice_seconds = repair_settings.current().slice_seconds
+        stored["slice_seconds"] = slice_seconds
+        display["slice_seconds"] = slice_seconds
     if run["ended_at"] is not None:
         display.update(end_stamp(run))
     created_at = format_time(now)

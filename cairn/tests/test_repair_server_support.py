@@ -28,7 +28,7 @@ from fastapi.testclient import TestClient
 from test_repair_server import BUDGET, ONE_CLAIM, Clock, heartbeat
 from test_repair_server_script import SCRIPT, SCRIPT_CLOCK_START, Advance, Call, FakeClock
 
-from cairn.server import db, repair, repair_auth, services
+from cairn.server import db, repair, repair_auth, repair_settings, services
 from cairn.server.app import app
 
 # Obviously fake role tokens: at least 32 printable ASCII characters each, and different.
@@ -126,6 +126,7 @@ def serve(
     repair_auth.reset()
     if tokens:
         repair_auth.configure_tokens(AGENT_TOKEN, DISPATCHER_TOKEN)
+    repair_settings.configure(slice_seconds=600)  # Phase 2's settings: shadow mode, slice 600, no owner code
     try:
         with TestClient(app, client=client, raise_server_exceptions=raise_server_exceptions) as test_client:
             yield test_client

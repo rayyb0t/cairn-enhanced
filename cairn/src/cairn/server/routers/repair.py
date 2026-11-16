@@ -33,12 +33,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
-from cairn.server import db
+from cairn.server import db, repair_owner, repair_settings
 from cairn.server.models import ProjectMeta
 from cairn.server.repair import (
     DIGEST_TIME_MARGIN_SECONDS,
-    SHADOW,
-    SLICE_SECONDS,
     agent_last_seen,
     current_window,
     end_open_run,
@@ -387,10 +385,11 @@ def list_runs(
             rows = live_runs(conn, project_id, limit)
         views = [run_view(conn, row, now) for row in rows[:limit]]
     next_cursor = _encode_cursor(rows[limit - 1]) if include_ended and len(rows) > limit else None
+    settings = repair_settings.current()
     return {
         "server_time": format_time(now),
-        "shadow": SHADOW,
-        "slice_seconds": SLICE_SECONDS,
+        "shadow": settings.shadow,
+        "slice_seconds": settings.slice_seconds,
         "review_rules": review_rules(),
         "runs": views,
         "next_cursor": next_cursor,
@@ -551,10 +550,17 @@ def put_project_repair(project_id: str, body: UpdateProjectRepairRequest, reques
 
 @router.get("/repair/settings", response_model=RepairSettingsView)
 def get_repair_settings() -> dict[str, Any]:
-    """The shadow settings, read-only constants, with which roles have a token and when the agent last polled."""
+    """The start-up settings, read-only, with which roles have a token, when the agent last polled, and, after
+    Phase 2's keys, the intent limit, whether apply mode was requested and what blocked it, and the owner code's state.
+    """
     seen = agent_last_seen()
+    settings = repair_settings.current()
     return {
         **settings_constants(),
         "roles_configured": roles_configured(),
         "agent_last_seen_at": format_time(seen) if seen is not None else None,
+        "max_extensions_per_intent": settings.effective_max_extensions_per_intent,
+        "apply_requested": settings.apply_requested,
+        "apply_blocked_by": settings.apply_blocked_by,
+        "owner_code": repair_owner.state(),
     }

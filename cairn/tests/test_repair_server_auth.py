@@ -215,6 +215,10 @@ SETTINGS = {
     "review": REVIEW_RULES,
     "roles_configured": {"agent": True, "dispatcher": True},
     "agent_last_seen_at": None,
+    "max_extensions_per_intent": 0,
+    "apply_requested": False,
+    "apply_blocked_by": None,
+    "owner_code": "not_configured",
 }
 
 

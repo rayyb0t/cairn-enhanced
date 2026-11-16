@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from cairn import __version__
-from cairn.server import db, repair_auth
+from cairn.server import db, repair_auth, repair_owner, repair_settings
 from cairn.server.routers import export, hints, intents, projects, repair, settings
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -16,6 +16,8 @@ STATIC_DIR = Path(__file__).parent / "static"
 async def lifespan(app: FastAPI):
     db.configure(db.DEFAULT_DB)
     repair_auth.load_tokens()
+    repair_owner.load()
+    repair_settings.load()
     yield
 
 

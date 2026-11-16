@@ -26,6 +26,8 @@ from cairn.server.repair import (
     clean_text,
     replace_lone_surrogates,
 )
+from cairn.server.repair_owner import OwnerState
+from cairn.server.repair_settings import BlockedBy
 
 # The largest budget, and so the bound of every number that enters time arithmetic.
 MAX_SECONDS = 604800
@@ -272,7 +274,9 @@ class RolesConfigured(BaseModel):
 
 
 class RepairSettingsView(BaseModel):
-    """GET /repair/settings: constants, read-only; there is no update model."""
+    """GET /repair/settings: the start-up settings, read-only; there is no update model. Phase 2's keys first, in
+    Phase 2's order, then Phase 3's: the answer follows this field order.
+    """
 
     shadow: bool
     slice_seconds: int
@@ -284,3 +288,7 @@ class RepairSettingsView(BaseModel):
     review: ReviewRules
     roles_configured: RolesConfigured
     agent_last_seen_at: str | None = None
+    max_extensions_per_intent: int
+    apply_requested: bool
+    apply_blocked_by: BlockedBy | None = None
+    owner_code: OwnerState
