@@ -633,11 +633,13 @@ def test_error_shapes(api: TestClient, clock: Clock) -> None:
     assert set(app.exception_handlers) == set(FastAPI().exception_handlers)
     assert app.user_middleware == []
 
-    # The routes the repair router adds, and the app serves: the five run endpoints, the switch and the settings.
+    # The routes the repair router adds, and the app serves: the seven run endpoints, the switch and the settings.
     added = {(route.path, tuple(sorted(route.methods))) for route in repair_router.router.routes}
     assert added == {
         ("/repair/runs/{run_id}", ("PUT",)),
         ("/repair/runs/{run_id}/end", ("POST",)),
+        ("/repair/runs/{run_id}/sync", ("POST",)),
+        ("/repair/runs/{run_id}/seal", ("POST",)),
         ("/repair/runs", ("GET",)),
         ("/repair/runs/{run_id}", ("GET",)),
         ("/repair/runs/{run_id}/reviews", ("POST",)),

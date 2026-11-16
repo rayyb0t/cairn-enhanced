@@ -11,6 +11,9 @@ listing then reads its runs in a second, read-only transaction); no existing end
 its intent through the foreign key of `repair_runs`, and its reviews with it, by today's project delete and reopen,
 so the sweep has no orphan pass. Every read here joins a run with its intent and project, so a row whose intent is
 gone (possible only after a delete run outside Cairn with foreign keys off) is never read.
+
+Phase 3 adds the seal, the applied version that the dispatcher's sync and /end report, the apply status of an
+extension, which the run's row decides once it is granted (spec 6.4), and the repair_overrun issue (spec 8.3).
 """
 
 from __future__ import annotations
@@ -651,7 +654,9 @@ def end_open_run(
     fact_id: str | None,
     now: datetime,
 ) -> bool:
-    """End an open run and stamp its issues; False if it had already ended."""
+    """End an open run, stamp its issues and recompute the apply status of its extension; False if it had already
+    ended.
+    """
     ended_at = format_time(now)
     cursor = conn.execute(
         "UPDATE repair_runs SET state = 'ended', ended_at = ?, end_reason = ?, last_alive_at = ?,"
@@ -661,6 +666,7 @@ def end_open_run(
     if cursor.rowcount == 0:
         return False
     stamp_run_issues(conn, run_id, now)
+    recompute_apply_status(conn, run_id, now)
     return True
 
 
@@ -764,7 +770,9 @@ def _snapshot(run: RowLike, window: Window, at: datetime) -> dict[str, Any]:
     }
 
 
-def _insert_issue(conn: sqlite3.Connection, run: RowLike, detail: dict[str, Any], created_at: str) -> int:
+def _insert_issue(
+    conn: sqlite3.Connection, run: RowLike, detail: dict[str, Any], created_at: str, *, kind: str = REPAIR_REVIEW
+) -> int:
     cursor = conn.execute(
         "INSERT INTO intent_issues (project_id, intent_id, run_id, kind, detail_json, created_at, updated_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -772,7 +780,7 @@ def _insert_issue(conn: sqlite3.Connection, run: RowLike, detail: dict[str, Any]
             run["project_id"],
             run["intent_id"],
             run["run_id"],
-            REPAIR_REVIEW,
+            kind,
             json.dumps(detail, ensure_ascii=False),
             created_at,
             created_at,
@@ -780,7 +788,7 @@ def _insert_issue(conn: sqlite3.Connection, run: RowLike, detail: dict[str, Any]
     )
     issue_id = cursor.lastrowid
     if issue_id is None:
-        raise sqlite3.DatabaseError("the repair_review issue was stored without an id")
+        raise sqlite3.DatabaseError(f"the {kind} issue was stored without an id")
     return issue_id
 
 
@@ -851,6 +859,11 @@ def end_run(
     last_alive_at, because the dispatcher's exit time is the truth, and applies the not-reviewed rule once more.
     Later calls fill only empty fields. Every change of last_alive_at or the outcome re-stamps the run's issues.
     /end does not check the switch.
+
+    Phase 3 (spec 7.5), on an exit report: applied_version takes the reported one when it is higher, one above the
+    run's version being ignored rather than refused, which would lose the end; the stored report carries each of the
+    two new fields only when the request does, so a forward-path run's is Phase 2's; and deadline_overrun true records
+    the run's repair_overrun issue once. Every /end recomputes the apply status of the run's extension (spec 6.4).
     """
     run = find_run(conn, run_id)
     if run is None:
@@ -858,11 +871,7 @@ def end_run(
     exit_reported = bool(body.model_fields_set & EXIT_REPORT_FIELDS)
     started = _required_time(run["started_at"])
     exited_at = format_time(max(now - timedelta(seconds=round(body.exited_seconds_ago or 0)), started))
-    report = (
-        json.dumps({"timed_out": body.timed_out, "cancelled": body.cancelled, "returncode": body.returncode})
-        if exit_reported
-        else None
-    )
+    report = json.dumps(_exit_report(body)) if exit_reported else None
     fact_id = run["intent_to_fact_id"]
     changed_at = format_time(now)
     if run["ended_at"] is None:
@@ -899,6 +908,9 @@ def end_run(
             corrected = find_run(conn, run_id)
             if corrected is not None:
                 settle_window(conn, corrected, now, agent_seen_before, again=True)
+    if exit_reported and body.applied_version is not None and body.applied_version <= run["version"]:
+        raise_applied_version(conn, run_id, body.applied_version, now)
+    recompute_apply_status(conn, run_id, now)
     ended = find_run(conn, run_id)
     if ended is not None:
         log_after_commit(
@@ -909,8 +921,190 @@ def end_run(
             ended["end_reason"],
             ended["outcome"],
         )
+    if exit_reported and body.deadline_overrun is True:
+        record_overrun(conn, run_id, now)
     sweep(conn, now, agent_seen_before)
     return find_run(conn, run_id)
+
+
+def _exit_report(body: RunEndRequest) -> dict[str, Any]:
+    """An exit report as outcome_json stores it: Phase 2's three fields, then Phase 3's applied_version and
+    deadline_overrun, each only when the request carries a value (spec 7.5), as the dispatcher sent it.
+    """
+    report: dict[str, Any] = {"timed_out": body.timed_out, "cancelled": body.cancelled, "returncode": body.returncode}
+    if body.applied_version is not None:
+        report["applied_version"] = body.applied_version
+    if body.deadline_overrun is not None:
+        report["deadline_overrun"] = body.deadline_overrun
+    return report
+
+
+# --------------------------------------------------------------------------- the applied version and the apply status
+
+# The apply statuses of an extension that the apply step granted (spec 6.4), which the run's row decides from then on.
+# A refused extend keeps "refused".
+GRANTED_STATUSES: frozenset[str] = frozenset({"granted", "applied", "not_delivered"})
+# A run whose exit report says it timed out this close to the deadline it had before an extension ended at that
+# deadline, so its wrapper never took the granted line, written too late: such a run ends within about 17 s after it,
+# and a run that took its extension ends a slice later or by itself (spec 6.4).
+EARLIER_DEADLINE_BEFORE_SECONDS = 10
+EARLIER_DEADLINE_AFTER_SECONDS = 30
+
+
+def raise_applied_version(conn: sqlite3.Connection, run_id: str, reported: int, now: datetime) -> bool:
+    """applied_version = max(applied_version, reported), for a version that the caller has checked is at most the run's;
+    True if it rose. The caller recomputes the apply status.
+    """
+    cursor = conn.execute(
+        "UPDATE repair_runs SET applied_version = ?, updated_at = ? WHERE run_id = ? AND applied_version < ?",
+        (reported, format_time(now), run_id, reported),
+    )
+    return cursor.rowcount > 0
+
+
+def _ended_at_earlier_deadline(run: RowLike, previous_deadline_at: object) -> bool:
+    """Whether the run's exit report says it timed out from 10 s before `previous_deadline_at` to 30 s after it. Its
+    exit time is last_alive_at, which an exit report sets, or corrects on a run that the sweep or a supersede ended
+    first, to /end's receive time minus exited_seconds_ago: both times are the server's.
+    """
+    report = _loads_object(run["outcome_json"])
+    if report is None or report.get("timed_out") is not True:
+        return False
+    exited = parse_time(run["last_alive_at"])
+    previous = parse_time(previous_deadline_at)
+    if exited is None or previous is None:
+        return False
+    earliest = previous - timedelta(seconds=EARLIER_DEADLINE_BEFORE_SECONDS)
+    latest = previous + timedelta(seconds=EARLIER_DEADLINE_AFTER_SECONDS)
+    return earliest <= exited <= latest
+
+
+def apply_status(run: RowLike, granted_version: int, previous_deadline_at: object) -> str:
+    """The status of an extension granted at `granted_version`, from the run's row (spec 6.4).
+
+    While the run is open: applied once a sync or /end has reported that version written (its applied_version), else
+    granted. Once it has ended: not_delivered if that version was never reported written, or if its exit report says
+    it timed out at the deadline it had before, previous_deadline_at (from 10 s before it to 30 s after it); otherwise
+    applied: it timed out a slice later, finished by itself, was cancelled, or ended with no exit report.
+    """
+    written = int(run["applied_version"]) >= granted_version
+    if run["ended_at"] is None:
+        return "applied" if written else "granted"
+    if not written or _ended_at_earlier_deadline(run, previous_deadline_at):
+        return "not_delivered"
+    return "applied"
+
+
+def recompute_apply_status(conn: sqlite3.Connection, run_id: str, now: datetime) -> int:
+    """Recompute, from the run's row, the apply status of every extension granted to it, in the review's stored detail
+    and in its issue (spec 6.4); returns how many reviews changed.
+
+    Called inside the transaction that changes the run's applied_version or ends it: a sync, every /end, and every
+    ending of the sweep or of a supersede (end_open_run). A granted review's stored detail holds its apply_status,
+    granted_version and previous_deadline_at, as the apply step writes them; any other review, a refused extend among
+    them, and a detail that cannot be read, are left as they are. A run with no granted extension, as every run in
+    shadow mode, has its reviews read and nothing written.
+    """
+    run = conn.execute(
+        "SELECT applied_version, ended_at, last_alive_at, outcome_json FROM repair_runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if run is None:
+        return 0
+    reviews = conn.execute(
+        "SELECT window_no, issue_id, detail_json FROM repair_reviews"
+        " WHERE run_id = ? AND source = 'agent' AND decision = 'extend' ORDER BY window_no",
+        (run_id,),
+    ).fetchall()
+    changed = 0
+    for review in reviews:
+        detail = _loads_object(review["detail_json"]) or {}
+        current = detail.get("apply_status")
+        granted_version = detail.get("granted_version")
+        if not (isinstance(current, str) and current in GRANTED_STATUSES):
+            continue
+        if not isinstance(granted_version, int) or isinstance(granted_version, bool):
+            continue
+        status = apply_status(run, granted_version, detail.get("previous_deadline_at"))
+        if status == current:
+            continue
+        conn.execute(
+            "UPDATE repair_reviews SET detail_json = ? WHERE run_id = ? AND window_no = ?",
+            (json.dumps({**detail, "apply_status": status}, ensure_ascii=False), run_id, review["window_no"]),
+        )
+        _set_issue_apply_status(conn, run_id, review["issue_id"], status, now)
+        changed += 1
+    return changed
+
+
+def _set_issue_apply_status(
+    conn: sqlite3.Connection, run_id: str, issue_id: int | None, status: str, now: datetime
+) -> None:
+    """The review's issue takes the apply status of its stored detail; an issue that cannot be read stays as it is."""
+    if issue_id is None:
+        return
+    issue = conn.execute(
+        "SELECT detail_json FROM intent_issues WHERE id = ? AND run_id = ? AND kind = ?",
+        (issue_id, run_id, REPAIR_REVIEW),
+    ).fetchone()
+    detail = _loads_object(issue["detail_json"]) if issue is not None else None
+    if detail is None or detail.get("apply_status") == status:
+        return
+    conn.execute(
+        "UPDATE intent_issues SET detail_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps({**detail, "apply_status": status}, ensure_ascii=False), format_time(now), issue_id),
+    )
+
+
+# --------------------------------------------------------------------------- the seal and the overrun
+
+# The kind of the intent issue recorded once per run when the dispatcher stopped waiting for its execute at the granted
+# deadline plus its bound (spec 8.3): the run's wrapper or deadline file was tampered with, or its process is stuck.
+REPAIR_OVERRUN = "repair_overrun"
+
+
+def seal_run(conn: sqlite3.Connection, run_id: str, version: int, now: datetime) -> bool:
+    """Seal an open, running run (spec 6.2, 7.4); True if this call sealed it, False if it was sealed already. The
+    version does not change: it counts changes of the deadline. A sealed run is not listed for review, a review of it
+    is refused (check 6a), and it lapses and ends as a running run does.
+    """
+    cursor = conn.execute(
+        "UPDATE repair_runs SET state = 'sealed', updated_at = ? WHERE run_id = ? AND ended_at IS NULL"
+        " AND state = 'running'",
+        (format_time(now), run_id),
+    )
+    if cursor.rowcount == 0:
+        return False
+    log_after_commit("repair run sealed run=%s version=%s", run_id, version)
+    return True
+
+
+def record_overrun(conn: sqlite3.Connection, run_id: str, now: datetime) -> bool:
+    """Record the run's repair_overrun issue (spec 8.3), unless it has one; True if this call recorded it. Its detail is
+    the run's deadline, start, budget, slices and applied version when /end reported the overrun.
+    """
+    run = conn.execute(
+        "SELECT run_id, project_id, intent_id, started_at, budget_seconds, deadline_at, slices_used, applied_version"
+        " FROM repair_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if run is None:
+        return False
+    recorded = conn.execute(
+        "SELECT 1 FROM intent_issues WHERE project_id = ? AND intent_id = ? AND run_id = ? AND kind = ?",
+        (run["project_id"], run["intent_id"], run_id, REPAIR_OVERRUN),
+    ).fetchone()
+    if recorded is not None:
+        return False
+    detail = {
+        "deadline_at": run["deadline_at"],
+        "run_started_at": run["started_at"],
+        "budget_seconds": run["budget_seconds"],
+        "slices_used": run["slices_used"],
+        "applied_version": run["applied_version"],
+    }
+    _insert_issue(conn, run, detail, format_time(now), kind=REPAIR_OVERRUN)
+    log_after_commit("repair run overrun recorded run=%s", run_id)
+    return True
 
 
 # --------------------------------------------------------------------------- agent reviews
@@ -1207,4 +1401,34 @@ def run_view(conn: sqlite3.Connection, run: RowLike, now: datetime, *, full_revi
         "seal_margin_seconds": run["seal_margin_seconds"],
         "applied_version": run["applied_version"],
         "slice_seconds": run["slice_seconds"],
+    }
+
+
+def sync_view(run: RowLike, now: datetime) -> dict[str, Any]:
+    """The SyncResponse of a run read with find_run (spec 7.3), which a sync, a seal and a seal's 409 stale_version
+    answer: the run's state (the view state), version and deadline as the server holds them, the time left by the
+    server's own clock (null once ended), its ceiling, seal margin and applied version as stored, and its current
+    window.
+    """
+    window = current_window(run)
+    deadline = _required_time(run["deadline_at"])
+    live = run["ended_at"] is None
+    return {
+        "run_id": run["run_id"],
+        "state": _view_state(run, deadline, now),
+        "version": run["version"],
+        "started_at": run["started_at"],
+        "deadline_at": run["deadline_at"],
+        "remaining_seconds": max(0, _whole_seconds(deadline - now)) if live else None,
+        "seal_margin_seconds": run["seal_margin_seconds"],
+        "ceiling_seconds": run["ceiling_seconds"],
+        "applied_version": run["applied_version"],
+        "server_time": format_time(now),
+        "window": {
+            "number": window.number,
+            "start_at": format_time(window.start),
+            "end_at": format_time(window.end),
+            "review_accept_until": format_time(window.accept_until),
+            "reviewable": window.reviewable,
+        },
     }

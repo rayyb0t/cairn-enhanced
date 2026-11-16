@@ -10,7 +10,7 @@ ignored, whatever it holds. Every id rule is a full match. A body that fails its
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from pydantic_core import PydanticKnownError
@@ -53,6 +53,19 @@ def valid_run_id(value: str) -> bool:
     return re.fullmatch(RUN_ID_PATTERN, value) is not None
 
 
+def refuse_array_or_object(value: Any, error_type: Literal["int_type", "bool_type"]) -> Any:
+    """`value`, unless it is a JSON array or object, which is refused with the type rule's own error, as pydantic gives
+    it for any array or object in an integer or a boolean field.
+
+    For the Phase 3 fields that hold a number or a boolean (each model's SCALAR_FIELDS), in a validator that runs before
+    _RepairRequest's surrogate pass, which walks arrays and objects by recursion: json.loads reads one nested far past
+    Python's recursion limit, which that walk, or the 422's echo of it, would reach, a 500 (spec 12.3).
+    """
+    if isinstance(value, list | dict):
+        raise PydanticKnownError(error_type)
+    return value
+
+
 class _RepairRequest(BaseModel):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
@@ -91,6 +104,9 @@ class RunRegisterRequest(_RepairRequest):
     ceiling_seconds: int | None = None
     seal_margin_seconds: int | None = None
 
+    # The fields refused as an array or an object before anything walks them, whose 422 does not echo such a value.
+    SCALAR_FIELDS: ClassVar[tuple[str, ...]] = CEILING_FIELDS
+
     @field_validator(*CEILING_FIELDS, mode="before")
     @classmethod
     def not_an_array_or_object(cls, value: Any) -> Any:
@@ -118,6 +134,60 @@ class RunEndRequest(_RepairRequest):
     cancelled: bool | None = None
     returncode: int | None = None
     exited_seconds_ago: float | None = Field(default=None, ge=0, le=MAX_SECONDS)
+    # Phase 3 (spec 7.5), in the exit report of a run on the wrapper path: the highest version the dispatcher wrote to
+    # the run's deadline file, and true when it stopped waiting at the overrun bound. Each is added to outcome_json
+    # only when sent; a version above the run's is ignored by /end rather than refused, which would lose the end.
+    applied_version: int | None = Field(default=None, ge=1)
+    deadline_overrun: bool | None = None
+
+    SCALAR_FIELDS: ClassVar[tuple[str, ...]] = ("applied_version", "deadline_overrun")
+
+    @field_validator("applied_version", mode="before")
+    @classmethod
+    def applied_version_not_an_array_or_object(cls, value: Any) -> Any:
+        return refuse_array_or_object(value, "int_type")
+
+    @field_validator("deadline_overrun", mode="before")
+    @classmethod
+    def deadline_overrun_not_an_array_or_object(cls, value: Any) -> Any:
+        return refuse_array_or_object(value, "bool_type")
+
+
+class SyncRequest(_RepairRequest):
+    """POST /repair/runs/{run_id}/sync (dispatcher token): the highest version the dispatcher has written to the run's
+    deadline file. One above the run's version is refused by the route (a coded 422, bad_applied_version).
+    """
+
+    applied_version: int = Field(ge=1)
+
+    SCALAR_FIELDS: ClassVar[tuple[str, ...]] = ("applied_version",)
+    # Its 422 does not echo a whole body that is an array, an object or raw bytes either (RepairRoute): json.loads reads
+    # an array nested far past Python's recursion limit, and the bytes of a body sent without a JSON content type need
+    # not be UTF-8, either of which would turn the 422 into a 500 (spec 12.3). Phase 2's request models keep FastAPI's
+    # echo of a whole body.
+    WHOLE_BODY_NOT_ECHOED: ClassVar[bool] = True
+
+    @field_validator("applied_version", mode="before")
+    @classmethod
+    def not_an_array_or_object(cls, value: Any) -> Any:
+        return refuse_array_or_object(value, "int_type")
+
+
+class SealRequest(_RepairRequest):
+    """POST /repair/runs/{run_id}/seal (dispatcher token): the version the dispatcher has written to the run's deadline
+    file, which must be the run's (409 stale_version otherwise).
+    """
+
+    expected_version: int
+
+    SCALAR_FIELDS: ClassVar[tuple[str, ...]] = ("expected_version",)
+    # As the sync's (SyncRequest).
+    WHOLE_BODY_NOT_ECHOED: ClassVar[bool] = True
+
+    @field_validator("expected_version", mode="before")
+    @classmethod
+    def not_an_array_or_object(cls, value: Any) -> Any:
+        return refuse_array_or_object(value, "int_type")
 
 
 EvidenceItem = Annotated[str, StringConstraints(min_length=1, max_length=EVIDENCE_MAX_CHARS)]
@@ -265,6 +335,37 @@ class RunRegisterResponse(BaseModel):
 
 class RunEndResponse(BaseModel):
     run: RunView
+
+
+class SyncWindow(BaseModel):
+    """The run's current window, as a sync or a seal answers it."""
+
+    number: int
+    start_at: str
+    end_at: str
+    review_accept_until: str
+    reviewable: bool
+
+
+class SyncResponse(BaseModel):
+    """POST /repair/runs/{run_id}/sync and /seal (spec 7.3, 7.4): the run's deadline as the server holds it, the time
+    left by the server's own clock, and its current window. The ceiling and seal margin are as stored, NULL on the
+    forward path. A seal's 409 stale_version carries these fields too.
+    """
+
+    run_id: str
+    # running, sealed, over_budget (live past its deadline) or ended
+    state: str
+    version: int
+    started_at: str
+    deadline_at: str
+    # null once the run has ended
+    remaining_seconds: int | None = None
+    seal_margin_seconds: int | None = None
+    ceiling_seconds: int | None = None
+    applied_version: int
+    server_time: str
+    window: SyncWindow
 
 
 class RunListResponse(BaseModel):

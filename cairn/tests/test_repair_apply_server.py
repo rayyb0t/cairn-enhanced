@@ -11,11 +11,23 @@ without them stores Phase 2's row plus the four columns and answers Phase 2's ru
 window after an extension, the last slice, never reviewable and settled with nothing recorded. P3S16: the cut-off, the
 deadline minus the run's seal margin, for a review and for the sweep's not-reviewed record.
 
+The dispatcher's Phase 3 calls (spec 7.3-7.5, 6.4, 8.3). P3S14: the sync, its applied version (the highest reported,
+never one above the run's version), its answer (the view state, over_budget included) and the apply status it moves to
+applied. P3S15: the seal, accepted only at the run's version and at or after the current window's cut-off, idempotent,
+never changing the version, its refusals in spec 7.4's order, and check 6a, which refuses a review of a sealed run's
+current window. Both start with the sweep, so a run whose claim lapsed is answered ended by the first sync or seal
+since, and raise their refusals once it has committed, so a refused call keeps the sweep's endings and records; neither
+echoes a whole body that is not a JSON object (never a 500). P3S17: the apply status of a granted extension through the
+run's end, decided by its row, a late exit report of a run already ended included. P3S18: /end's two fields and the
+repair_overrun issue. P3S25: the two new routes check their token before the body. P3S26: every answer validates
+against its model, with no key dropped.
+
 The server fixture is Phase 2's (both role tokens, the clock frozen) with Phase 3's settings configured before the app
 starts, which its lifespan then keeps: shadow mode without an owner code, or apply mode with one (spec 17). Projects are
 created and switched with the owner code, which the server checks from build step 5 on and ignores before. Until build
-step 4 brings the apply step, an extension is made directly in the table, by the UPDATE of a grant (spec 7.2). Every
-owner code and token here is an obviously fake one, never printed; no test writes a hash file.
+step 4 brings the apply step, an extension is made directly in the table, by the UPDATE of a grant (spec 7.2), and a
+grant also marks the review's stored detail and issue as the apply step marks them (spec 6.4). Every owner code and
+token here is an obviously fake one, never printed; no test writes a hash file.
 """
 
 from __future__ import annotations
@@ -23,6 +35,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -37,8 +50,10 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from test_repair_server import (
+    ACCEPT_UNTIL,
     BUDGET,
     CLOSES,
     OPENS,
@@ -49,9 +64,11 @@ from test_repair_server import (
     heartbeat,
     traced_sql,
 )
+from test_repair_server_auth import NOT_JSON
 from test_repair_server_support import (
     AGENT,
     AGENT_TOKEN,
+    AUTH_LOGGER,
     DISPATCHER,
     DISPATCHER_TOKEN,
     LOCATOR,
@@ -59,13 +76,16 @@ from test_repair_server_support import (
     WINDOW_KEYS,
     capture_repair_logs,
     coded,
+    end,
     exit_end,
     freeze_clock,
     get_run,
     issue_details,
+    outcome_end,
     poll,
     post_review,
     put_run,
+    records,
     repair_lines,
     review_body,
     run_body,
@@ -75,7 +95,19 @@ from test_repair_server_support import (
 
 from cairn.server import db, repair, repair_auth, repair_owner, repair_settings
 from cairn.server.app import app
-from cairn.server.repair_models import RunDetailView, RunRegisterRequest, RunView
+from cairn.server.models import IntentIssue
+from cairn.server.repair_models import (
+    RepairSettingsView,
+    ReviewResponse,
+    RunDetailView,
+    RunEndResponse,
+    RunListResponse,
+    RunRegisterRequest,
+    RunRegisterResponse,
+    RunView,
+    SyncResponse,
+)
+from cairn.server.routers import repair as repair_router
 
 # The four columns of spec 5, in their order, with (type, notnull, dflt_value, pk) as PRAGMA table_info gives them.
 PHASE3_COLUMNS = {
@@ -1302,3 +1334,1120 @@ def test_the_cut_off(
             f"repair review refused run={runs['p-late']} code=window_closed",
             f"repair review refused run={runs['q-late']} code=window_closed",
         ]
+
+
+# --------------------------------------------------------------------------- the dispatcher's sync and seal
+
+# The keys of a sync's or a seal's answer, and of its window, in spec 7.3's order.
+SYNC_KEYS = [
+    "run_id",
+    "state",
+    "version",
+    "started_at",
+    "deadline_at",
+    "remaining_seconds",
+    "seal_margin_seconds",
+    "ceiling_seconds",
+    "applied_version",
+    "server_time",
+    "window",
+]
+SYNC_WINDOW_KEYS = ["number", "start_at", "end_at", "review_accept_until", "reviewable"]
+# The ceiling of every wrapper-path run here, and the deadline of one extended by one slice.
+CEILING = BUDGET + SLICE + CEILING_MARGIN_SECONDS
+EXTENDED = BUDGET + SLICE
+
+
+def sync(client: TestClient, run_id: str, applied_version: Any, headers: Any = None) -> httpx.Response:
+    """POST /repair/runs/{run_id}/sync, with the dispatcher token unless other headers are given."""
+    return client.post(
+        f"/repair/runs/{run_id}/sync",
+        json={"applied_version": applied_version},
+        headers=DISPATCHER if headers is None else headers,
+    )
+
+
+def seal(client: TestClient, run_id: str, expected_version: Any, headers: Any = None) -> httpx.Response:
+    """POST /repair/runs/{run_id}/seal, with the dispatcher token unless other headers are given."""
+    return client.post(
+        f"/repair/runs/{run_id}/seal",
+        json={"expected_version": expected_version},
+        headers=DISPATCHER if headers is None else headers,
+    )
+
+
+def sync_answer(response: httpx.Response) -> dict[str, Any]:
+    """The 200 of a sync or a seal: every key of spec 7.3, in its order, valid against SyncResponse."""
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert list(answer) == SYNC_KEYS and list(answer["window"]) == SYNC_WINDOW_KEYS, answer
+    assert SyncResponse.model_validate(answer).model_dump() == answer
+    return answer
+
+
+def sync_fields(
+    run_id: str,
+    now: int,
+    *,
+    state: str = "running",
+    version: int = 1,
+    applied_version: int = 1,
+    slices: int = 0,
+    margin: int | None = 10,
+    ended: bool = False,
+) -> dict[str, Any]:
+    """The answer spec 7.3 gives at `now` (seconds after START) for a reviewable run registered at START with BUDGET
+    and this seal margin (None: on the forward path, with no ceiling), extended `slices` times by SLICE.
+    """
+    deadline = BUDGET + slices * SLICE
+    return {
+        "run_id": run_id,
+        "state": state,
+        "version": version,
+        "started_at": at(0),
+        "deadline_at": at(deadline),
+        "remaining_seconds": None if ended else max(0, deadline - now),
+        "seal_margin_seconds": margin,
+        "ceiling_seconds": None if margin is None else CEILING,
+        "applied_version": applied_version,
+        "server_time": at(now),
+        "window": {
+            "number": slices + 1,
+            "start_at": at(0 if slices == 0 else deadline - SLICE),
+            "end_at": at(deadline),
+            "review_accept_until": at(deadline - (10 if margin is None else margin)),
+            "reviewable": slices == 0,
+        },
+    }
+
+
+def mark_review(run_id: str, now: float, marks: dict[str, Any]) -> None:
+    """Merge `marks` into the stored detail and the issue of the run's agent review of window 1, as the apply step
+    writes its result into both (spec 7.2, 6.4): directly in the tables until build step 4.
+    """
+    with db.get_conn() as conn:
+        review = conn.execute(
+            "SELECT issue_id, detail_json FROM repair_reviews WHERE run_id = ? AND window_no = 1 AND source = 'agent'",
+            (run_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE repair_reviews SET detail_json = ? WHERE run_id = ? AND window_no = 1",
+            (json.dumps({**json.loads(review["detail_json"]), **marks}, ensure_ascii=False), run_id),
+        )
+        issue = conn.execute("SELECT detail_json FROM intent_issues WHERE id = ?", (review["issue_id"],)).fetchone()
+        conn.execute(
+            "UPDATE intent_issues SET detail_json = ?, updated_at = ? WHERE id = ?",
+            (
+                json.dumps({**json.loads(issue["detail_json"]), **marks}, ensure_ascii=False),
+                at(now),
+                review["issue_id"],
+            ),
+        )
+
+
+def grant_in_table(run_id: str, now: float) -> None:
+    """An extend granted as the apply step grants it, until build step 4 brings that step: the grant's UPDATE
+    (extend_in_table), and the run's agent review of window 1 marked granted, in its stored detail and its issue, with
+    the version the grant made, the deadline before it, and the run's new deadline and slices (spec 7.2, 6.4).
+    """
+    before = run_row(run_id)
+    extend_in_table(run_id, now)
+    after = run_row(run_id)
+    mark_review(
+        run_id,
+        now,
+        {
+            "mode": "apply",
+            "applied": True,
+            "apply_status": "granted",
+            "granted_version": after["version"],
+            "previous_deadline_at": before["deadline_at"],
+            "deadline_at": after["deadline_at"],
+            "slices_used": after["slices_used"],
+        },
+    )
+
+
+def review_issue(run_id: str) -> dict[str, Any]:
+    """The issue row of the run's agent review of window 1."""
+    review = table("repair_reviews", "WHERE run_id = ? AND window_no = 1 AND source = 'agent'", (run_id,))[0]
+    return table("intent_issues", "WHERE id = ?", (review["issue_id"],))[0]
+
+
+def stored_review(run_id: str) -> dict[str, Any]:
+    """The stored detail of the run's agent review of window 1."""
+    review = table("repair_reviews", "WHERE run_id = ? AND window_no = 1 AND source = 'agent'", (run_id,))[0]
+    return json.loads(review["detail_json"])
+
+
+def ending(run_id: str) -> tuple[Any, Any, Any]:
+    """(end_reason, ended_at, last_alive_at) of the run's row."""
+    row = run_row(run_id)
+    return row["end_reason"], row["ended_at"], row["last_alive_at"]
+
+
+def apply_statuses(run_id: str) -> tuple[Any, Any]:
+    """The apply status of the run's agent review of window 1: (in its stored detail, in its issue)."""
+    issue = json.loads(review_issue(run_id)["detail_json"])
+    return stored_review(run_id).get("apply_status"), issue.get("apply_status")
+
+
+def deep_literals() -> list[tuple[int, str]]:
+    """An array and an object, each nested as deep as each of DEEP_NESTING, as JSON literals."""
+    return [
+        (depth, literal)
+        for depth in DEEP_NESTING
+        for literal in ("[" * depth + "]" * depth, '{"a":' * depth + "1" + "}" * depth)
+    ]
+
+
+def raw_post(client: TestClient, path: str, text: str) -> httpx.Response:
+    """A POST of `text` as the JSON body, with the dispatcher token."""
+    return client.post(path, content=text, headers={**DISPATCHER, "Content-Type": "application/json"})
+
+
+# The 422 of a whole body that is not a JSON object, as the sync and the seal answer it: FastAPI's own error, without
+# the body as its input (spec 12.3).
+NOT_AN_OBJECT = {
+    "type": "model_attributes_type",
+    "loc": ["body"],
+    "msg": "Input should be a valid dictionary or object to extract fields from",
+}
+# Whole bodies that are not a JSON object, each with the content type it is sent with (None: no Content-Type header):
+# an array nested far past Python's recursion limit, which json.loads reads; bytes that are not UTF-8, which FastAPI
+# passes on as they are when the content type is not JSON's; and JSON sent as text, also passed on as bytes.
+ODD_BODIES: list[tuple[bytes, str | None]] = [
+    (b"[" * DEEP_NESTING[1] + b"]" * DEEP_NESTING[1], "application/json"),
+    (b"\xff\xfe", "text/plain"),
+    (b"\xff\xfe", None),
+    (b'{"applied_version": 1, "expected_version": 1}', "text/plain"),
+]
+
+
+def post_body(
+    client: TestClient, path: str, body: bytes, content_type: str | None, headers: Any = None
+) -> httpx.Response:
+    """A POST of the raw `body` with this Content-Type, or with none, and the dispatcher token unless other headers are
+    given.
+    """
+    sent = dict(DISPATCHER if headers is None else headers)
+    if content_type is not None:
+        sent["Content-Type"] = content_type
+    response = client.post(path, content=body, headers=sent)
+    assert response.request.headers.get("content-type") == content_type, response.request.headers
+    return response
+
+
+def check_whole_bodies(client: TestClient, path: str, field: str) -> None:
+    """A whole body that is not a JSON object gets FastAPI's 422 without its input, never a 500 (spec 12.3): an array
+    nested as deep as each of DEEP_NESTING, an object as deep (its required `field` missing, the body not echoed), and
+    each of ODD_BODIES.
+    """
+    missing = {"type": "missing", "loc": ["body", field], "msg": "Field required"}
+    for depth, literal in deep_literals():
+        response = raw_post(client, path, literal)
+        expected = NOT_AN_OBJECT if literal.startswith("[") else missing
+        assert (response.status_code, response.json()) == (422, {"detail": [expected]}), depth
+    for body, content_type in ODD_BODIES:
+        response = post_body(client, path, body, content_type)
+        assert (response.status_code, response.json()) == (422, {"detail": [NOT_AN_OBJECT]}), (body[:8], content_type)
+
+
+# --------------------------------------------------------------------------- P3S14: sync (spec 7.3)
+
+
+# P3S14
+@pytest.mark.parametrize("mode", MODES)
+def test_sync(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture) -> None:
+    capture_repair_logs(caplog)
+    with phase3_server(tmp_path, mode) as api:
+        # run-0001 and run-0004 are extended, run-0002 ends early, run-0003 is on the forward path. The intents i005 to
+        # i008 take the late runs at the end.
+        project_id = create_project(api, intents=8)
+        claims = claims_of(project_id, 4)
+        heartbeats(api, claims)
+        for number, (_project, intent_id, worker) in enumerate(claims, start=1):
+            forward = number == 3
+            body = run_body(project_id, intent_id, worker) if forward else wrapper_body(project_id, intent_id, worker)
+            register(api, f"run-{number:04d}", body)
+
+        # The answer: the run as the server holds it, the time left by the server's own clock and the current window,
+        # every key in spec 7.3's order; a forward-path run's ceiling and seal margin as stored, NULL, and its cut-off
+        # Phase 2's. An applied version the run already has writes nothing, and a sync logs nothing.
+        keep_alive(api, clock, claims, 5)
+        caplog.clear()
+        stored = table("repair_runs")
+        assert sync_answer(sync(api, "run-0001", 1)) == sync_fields("run-0001", 5)
+        assert sync_answer(sync(api, "run-0003", 1)) == sync_fields("run-0003", 5, margin=None)
+        assert table("repair_runs") == stored
+        assert repair_lines(caplog) == []
+
+        # A version above the run's: the coded 422 bad_applied_version, after the sweep, with nothing written. A value
+        # the model refuses gets FastAPI's own 422; an array or an object, nested as deep as json.loads reads, the
+        # integer rule's error with the value not echoed, never a 500.
+        coded(sync(api, "run-0001", 2), 422, "bad_applied_version")
+        coded(sync(api, "run-0003", 10**30), 422, "bad_applied_version")
+        for value in (0, -1, 1.5, "one", None, [1], {"version": 1}):
+            assert validation_locs(sync(api, "run-0001", value)) == [["body", "applied_version"]], value
+        missing = api.post("/repair/runs/run-0001/sync", json={}, headers=DISPATCHER)
+        assert validation_locs(missing) == [["body", "applied_version"]]
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            response = raw_post(api, "/repair/runs/run-0001/sync", f'{{"applied_version": {literal}}}')
+            assert validation_locs(response) == [["body", "applied_version"]], literal
+        not_an_integer = {
+            "type": "int_type",
+            "loc": ["body", "applied_version"],
+            "msg": "Input should be a valid integer",
+        }
+        for depth, literal in deep_literals():
+            response = raw_post(api, "/repair/runs/run-0001/sync", f'{{"applied_version": {literal}}}')
+            assert (response.status_code, response.json()) == (422, {"detail": [not_an_integer]}), depth
+        # A whole body that is not an object is not echoed either: an array or an object nested as deep, bytes that are
+        # not UTF-8 sent as text or with no content type, and JSON sent as text.
+        check_whole_bodies(api, "/repair/runs/run-0001/sync", "applied_version")
+        assert table("repair_runs") == stored
+        # A field the model does not declare is ignored, as by every repair request model.
+        response = api.post(
+            "/repair/runs/run-0001/sync", json={"applied_version": 1, "added_later": [[["x"]]]}, headers=DISPATCHER
+        )
+        assert sync_answer(response) == sync_fields("run-0001", 5)
+
+        # An extend granted (in the table until build step 4): the sync answers the new deadline and version, and the
+        # extension stays granted until the dispatcher reports that version written. Then applied_version takes it,
+        # and the extension reads applied, in the review's stored detail and in its issue, from the sync that wrote it.
+        keep_alive(api, clock, claims, OPENS + 2)
+        for run_id in ("run-0001", "run-0004"):
+            response = post_review(api, run_id, review_body(OPENS + 2))
+            assert response.status_code == 201, response.text
+        keep_alive(api, clock, claims, OPENS + 10)
+        for run_id in ("run-0001", "run-0004"):
+            grant_in_table(run_id, OPENS + 10)
+        keep_alive(api, clock, claims, OPENS + 13)
+        extended: dict[str, Any] = {"version": 2, "slices": 1}
+        assert sync_answer(sync(api, "run-0001", 1)) == sync_fields("run-0001", OPENS + 13, **extended)
+        assert (run_row("run-0001")["applied_version"], apply_statuses("run-0001")) == (1, ("granted", "granted"))
+        keep_alive(api, clock, claims, OPENS + 16)
+        answer = sync_answer(sync(api, "run-0001", 2))
+        assert answer == sync_fields("run-0001", OPENS + 16, applied_version=2, **extended)
+        assert (run_row("run-0001")["applied_version"], run_row("run-0001")["updated_at"]) == (2, at(OPENS + 16))
+        assert apply_statuses("run-0001") == ("applied", "applied")
+        assert review_issue("run-0001")["updated_at"] == at(OPENS + 16)
+
+        # A lower version later: applied_version only rises, and nothing is written.
+        keep_alive(api, clock, claims, OPENS + 19)
+        stored = table("repair_runs")
+        assert sync_answer(sync(api, "run-0001", 1)) == sync_fields(
+            "run-0001", OPENS + 19, applied_version=2, **extended
+        )
+        assert table("repair_runs") == stored
+        assert apply_statuses("run-0001") == ("applied", "applied")
+
+        # The switch is not checked: a run switched off mid-run keeps the deadline it was granted, and is answered.
+        caplog.clear()
+        switch(api, project_id, False)
+        assert sync_answer(sync(api, "run-0001", 2)) == sync_fields(
+            "run-0001", OPENS + 19, applied_version=2, **extended
+        )
+        switch(api, project_id, True)
+        assert repair_lines(caplog) == [
+            f"repair switch project={project_id} enabled=False client=-",
+            f"repair switch project={project_id} enabled=True client=-",
+        ]
+
+        # An ended run is answered too, as ended, with no time left. run-0002 ended by its exit report. run-0004's claim
+        # lapsed with its extension granted and never reported written, so not delivered (spec 6.4); a sync that then
+        # reports it written still raises its applied version, and the status follows it.
+        exit_end(api, "run-0002", exited_seconds_ago=0)
+        assert sync_answer(sync(api, "run-0002", 1)) == sync_fields("run-0002", OPENS + 19, state="ended", ended=True)
+        keep_alive(api, clock, claims[:3], OPENS + 80)
+        poll(api)
+        assert run_row("run-0004")["end_reason"] == "claim_lost"
+        assert apply_statuses("run-0004") == ("not_delivered", "not_delivered")
+        assert sync_answer(sync(api, "run-0004", 2)) == sync_fields(
+            "run-0004", OPENS + 80, state="ended", applied_version=2, ended=True, **extended
+        )
+        assert (run_row("run-0004")["applied_version"], apply_statuses("run-0004")) == (2, ("applied", "applied"))
+
+        # An unknown run: 404. The dispatcher token only: the agent's, none or a wrong one get the coded 401, with the
+        # failure line that names the endpoint, and nothing is written.
+        coded(sync(api, "run-0099", 1), 404, "run_not_found")
+        stored = table("repair_runs")
+        caplog.clear()
+        for headers in (AGENT, {}, {repair_auth.AUTH_HEADER: "w" * 40}):
+            detail = coded(sync(api, "run-0001", 2, headers=headers), 401, "unauthorized")
+            assert set(detail) == {"code", "message"}
+        assert records(caplog, AUTH_LOGGER) == [
+            (logging.WARNING, "repair auth failed role=dispatcher endpoint=runs.sync")
+        ]
+        assert table("repair_runs") == stored
+
+        # The sync's transaction starts with the sweep, and a refusal is raised once it has committed (spec 7, 7.3).
+        # Four late runs, registered now as launched at START (a register that came late): the claims of run-0005 to
+        # run-0007 lapse one after another, each with no repair request between its lapse and a sync (keep_alive only
+        # heartbeats), and run-0008 lives on, unreviewed.
+        late = claims_of(project_id, 8)[4:]
+        heartbeats(api, late)
+        for number, (_project, intent_id, worker) in enumerate(late, start=5):
+            body = wrapper_body(project_id, intent_id, worker, started_seconds_ago=OPENS + 80)
+            register(api, f"run-{number:04d}", body)
+        alive = [*claims[:3], *late]
+
+        # run-0005's own sync, the first repair request since its claim lapsed, answers it ended: its sweep ended it.
+        alive.remove(late[0])
+        keep_alive(api, clock, alive, OPENS + 150)
+        assert run_row("run-0005")["ended_at"] is None
+        assert sync_answer(sync(api, "run-0005", 1)) == sync_fields("run-0005", OPENS + 150, state="ended", ended=True)
+        assert ending("run-0005") == ("claim_lost", at(OPENS + 150), at(OPENS + 80))
+
+        # A sync refused 422 bad_applied_version, the first repair request since run-0006's claim lapsed, keeps the
+        # sweep's ending, and the not-reviewed record that the sweep made with it (run-0006 was alive after its window
+        # closed), and that record's line.
+        alive.remove(late[1])
+        keep_alive(api, clock, alive, OPENS + 220)
+        caplog.clear()
+        coded(sync(api, "run-0001", 3), 422, "bad_applied_version")
+        assert ending("run-0006") == ("claim_lost", at(OPENS + 220), at(OPENS + 150))
+        assert reviews_of("run-0006") == [(1, "server", "not_reviewed")]
+        assert repair_lines(caplog) == [
+            f"repair window not reviewed run=run-0006 project={project_id} intent=i006 window=1 why=agent_seen"
+        ]
+        # So does a sync refused 404, the first repair request since run-0007's claim lapsed.
+        alive.remove(late[2])
+        keep_alive(api, clock, alive, OPENS + 290)
+        caplog.clear()
+        coded(sync(api, "run-0099", 1), 404, "run_not_found")
+        assert ending("run-0007") == ("claim_lost", at(OPENS + 290), at(OPENS + 220))
+        assert reviews_of("run-0007") == [(1, "server", "not_reviewed")]
+        assert repair_lines(caplog) == [
+            f"repair window not reviewed run=run-0007 project={project_id} intent=i007 window=1 why=agent_seen"
+        ]
+        # And the not-reviewed record of a live run past its cut-off: run-0008's, which the refused sync's sweep makes.
+        keep_alive(api, clock, alive, BUDGET + 5)
+        assert reviews_of("run-0008") == []
+        caplog.clear()
+        coded(sync(api, "run-0008", 2), 422, "bad_applied_version")
+        assert reviews_of("run-0008") == [(1, "server", "not_reviewed")]
+        assert repair_lines(caplog) == [
+            f"repair window not reviewed run=run-0008 project={project_id} intent=i008 window=1 why=agent_seen"
+        ]
+
+        # The answer's state is the view state: a live run past its deadline, not sealed, syncs as over_budget, with no
+        # time left (never below 0), on the wrapper path and on the forward path; the extended run, live within its new
+        # deadline, as running.
+        assert [run_row(run_id)["state"] for run_id in ("run-0003", "run-0008")] == ["running", "running"]
+        over_budget = sync_answer(sync(api, "run-0008", 1))
+        assert over_budget == sync_fields("run-0008", BUDGET + 5, state="over_budget")
+        assert over_budget["remaining_seconds"] == 0
+        over_budget = sync_answer(sync(api, "run-0003", 1))
+        assert over_budget == sync_fields("run-0003", BUDGET + 5, state="over_budget", margin=None)
+        assert over_budget["remaining_seconds"] == 0
+        assert sync_answer(sync(api, "run-0001", 2)) == sync_fields(
+            "run-0001", BUDGET + 5, applied_version=2, **extended
+        )
+
+
+# --------------------------------------------------------------------------- P3S15: seal (spec 7.4, 7.2 check 6a)
+
+
+# P3S15
+@pytest.mark.parametrize("mode", MODES)
+def test_seal(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture) -> None:
+    capture_repair_logs(caplog)
+    with phase3_server(tmp_path, mode) as api:
+        # run-0001 is never reviewed, run-0002 is reviewed (continue), run-0003 is reviewed and extended, run-0004 ends
+        # early. The intents i005 to i008 take the late runs at the end.
+        project_id = create_project(api, intents=8)
+        claims = claims_of(project_id, 4)
+        heartbeats(api, claims)
+        runs = ["run-0001", "run-0002", "run-0003", "run-0004"]
+        for run_id, (_project, intent_id, worker) in zip(runs, claims, strict=True):
+            register(api, run_id, wrapper_body(project_id, intent_id, worker))
+        keep_alive(api, clock, claims, OPENS + 2)
+        continued = review_body(OPENS + 2, decision="continue", review_id="rv-continue-0123456789")
+        extend = review_body(OPENS + 2, review_id="rv-extend-0123456789")
+        for run_id, body in (("run-0002", continued), ("run-0003", extend)):
+            response = post_review(api, run_id, body)
+            assert response.status_code == 201, response.text
+
+        # Before the current window's cut-off, by the server's clock: 409 too_early, with the time left and the cut-off;
+        # nothing changes.
+        stored = table("repair_runs")
+        detail = coded(seal(api, "run-0001", 1), 409, "too_early")
+        assert {key: value for key, value in detail.items() if key != "message"} == {
+            "code": "too_early",
+            "remaining_seconds": BUDGET - (OPENS + 2),
+            "review_accept_until": at(ACCEPT_UNTIL),
+        }
+        assert table("repair_runs") == stored
+
+        # The extension (in the table until build step 4): window 2 of run-0003 is its current window, never
+        # reviewable, so before any seal a review of it gets 409 not_reviewable.
+        keep_alive(api, clock, claims, OPENS + 10)
+        grant_in_table("run-0003", OPENS + 10)
+        window_2 = review_body(OPENS + 2, window=2, review_id="rv-window-2-0123456789")
+        coded(post_review(api, "run-0003", window_2), 409, "not_reviewable")
+
+        # One second before window 1's cut-off: still too early.
+        keep_alive(api, clock, claims, ACCEPT_UNTIL - 1)
+        detail = coded(seal(api, "run-0001", 1), 409, "too_early")
+        assert (detail["remaining_seconds"], detail["review_accept_until"]) == (11, at(ACCEPT_UNTIL))
+
+        # At the cut-off. A review of window 1 gets the same answers before the seal and after it (spec 7.2): check 4's
+        # window_closed once the sweep recorded "not reviewed" (run-0001), check 3's already_reviewed once the agent
+        # reviewed it (run-0002, run-0003), and check 2's replay for the agent's own review id.
+        keep_alive(api, clock, claims, ACCEPT_UNTIL)
+        another = review_body(CLOSES, decision="continue", review_id="rv-another-0123456789")
+
+        def check_window_1() -> None:
+            for run_id, body, code in (
+                ("run-0001", another, "window_closed"),
+                ("run-0002", another, "already_reviewed"),
+                ("run-0002", continued, None),
+                ("run-0003", another, "already_reviewed"),
+                ("run-0003", extend, None),
+            ):
+                response = post_review(api, run_id, body)
+                if code is None:
+                    assert (response.status_code, response.json()["created"]) == (200, False), response.text
+                else:
+                    coded(response, 409, code)
+
+        check_window_1()
+        assert reviews_of("run-0001") == [(1, "server", "not_reviewed")]
+
+        # At the cut-off and the run's version: 200 with the sync fields, the state sealed and the version unchanged.
+        caplog.clear()
+        first = sync_answer(seal(api, "run-0001", 1))
+        assert first == sync_fields("run-0001", ACCEPT_UNTIL, state="sealed")
+        assert (run_row("run-0001")["state"], run_row("run-0001")["updated_at"]) == ("sealed", at(ACCEPT_UNTIL))
+        # Idempotent: sealing again answers the same and writes and logs nothing.
+        stored = table("repair_runs")
+        assert sync_answer(seal(api, "run-0001", 1)) == first
+        assert table("repair_runs") == stored
+        assert sync_answer(seal(api, "run-0002", 1)) == sync_fields("run-0002", ACCEPT_UNTIL, state="sealed")
+        assert repair_lines(caplog, "repair run sealed") == [
+            "repair run sealed run=run-0001 version=1",
+            "repair run sealed run=run-0002 version=1",
+        ]
+        check_window_1()
+
+        # The extended run: an extension landed, so a seal at the version before it gets 409 stale_version with the
+        # run's sync fields, its newer deadline among them; at the run's version it is too early until window 2's
+        # cut-off, whatever window 1's was.
+        detail = coded(seal(api, "run-0003", 1), 409, "stale_version")
+        fields = {key: value for key, value in detail.items() if key not in ("code", "message")}
+        assert list(fields) == SYNC_KEYS
+        assert fields == sync_fields("run-0003", ACCEPT_UNTIL, version=2, slices=1)
+        assert SyncResponse.model_validate(fields).model_dump() == fields
+        detail = coded(seal(api, "run-0003", 2), 409, "too_early")
+        assert (detail["remaining_seconds"], detail["review_accept_until"]) == (
+            EXTENDED - ACCEPT_UNTIL,
+            at(EXTENDED - 10),
+        )
+        assert run_row("run-0003")["state"] == "running"
+
+        # A sealed run is not listed for review; its view says sealed.
+        assert [run["run_id"] for run in poll(api)["runs"]] == ["run-0003", "run-0004"]
+        assert [run_detail(api, run_id)["state"] for run_id in runs] == ["sealed", "sealed", "running", "running"]
+
+        # An ended run: 409 run_ended with its end reason; so does a sealed run once it has ended. A sealed run past its
+        # deadline still syncs as sealed until then.
+        exit_end(api, "run-0004", exited_seconds_ago=0)
+        assert coded(seal(api, "run-0004", 1), 409, "run_ended")["end_reason"] == "dispatcher"
+        keep_alive(api, clock, claims[:3], BUDGET + 6)
+        for run_id in ("run-0001", "run-0002"):
+            assert sync_answer(sync(api, run_id, 1))["state"] == "sealed"
+            exit_end(api, run_id, exited_seconds_ago=0, timed_out=True, returncode=124)
+            assert coded(seal(api, run_id, 1), 409, "run_ended")["end_reason"] == "dispatcher"
+        coded(seal(api, "run-0099", 1), 404, "run_not_found")
+
+        # Window 2's cut-off: the extended run seals at its version, which does not change.
+        keep_alive(api, clock, claims[2:3], EXTENDED - 11)
+        detail = coded(seal(api, "run-0003", 2), 409, "too_early")
+        assert (detail["remaining_seconds"], detail["review_accept_until"]) == (11, at(EXTENDED - 10))
+        keep_alive(api, clock, claims[2:3], EXTENDED - 10)
+        caplog.clear()
+        assert sync_answer(seal(api, "run-0003", 2)) == sync_fields(
+            "run-0003", EXTENDED - 10, state="sealed", version=2, slices=1
+        )
+        assert repair_lines(caplog, "repair run sealed") == ["repair run sealed run=run-0003 version=2"]
+        # A review of window 2 of the extended, sealed run: 409 sealed (check 6a), where it was not_reviewable before
+        # the seal. Window 1's answers stay what they were.
+        coded(post_review(api, "run-0003", window_2), 409, "sealed")
+        assert repair_lines(caplog, "repair review refused") == ["repair review refused run=run-0003 code=sealed"]
+        coded(post_review(api, "run-0003", another), 409, "already_reviewed")
+        replay = post_review(api, "run-0003", extend)
+        assert (replay.status_code, replay.json()["created"]) == (200, False)
+        assert reviews_of("run-0003") == [(1, "agent", "extend")]
+        assert [run_row(run_id)["version"] for run_id in runs] == [1, 1, 2, 1]
+
+        # The model's 422 (no echo of an array or an object, never a 500), and the dispatcher token only.
+        stored = table("repair_runs")
+        for value in ("two", None, 2.5, [2], {"version": 2}):
+            assert validation_locs(seal(api, "run-0003", value)) == [["body", "expected_version"]], value
+        not_an_integer = {
+            "type": "int_type",
+            "loc": ["body", "expected_version"],
+            "msg": "Input should be a valid integer",
+        }
+        for depth, literal in deep_literals():
+            response = raw_post(api, "/repair/runs/run-0003/seal", f'{{"expected_version": {literal}}}')
+            assert (response.status_code, response.json()) == (422, {"detail": [not_an_integer]}), depth
+        check_whole_bodies(api, "/repair/runs/run-0003/seal", "expected_version")
+        for headers in (AGENT, {}):
+            coded(seal(api, "run-0003", 2, headers=headers), 401, "unauthorized")
+        assert table("repair_runs") == stored
+
+        # run_ended comes before stale_version (spec 7.4's order): the extended run, once ended, is refused run_ended at
+        # the version before its extension, and at any other, as at its own.
+        exit_end(api, "run-0003", exited_seconds_ago=0)
+        for version in (1, 2, 3):
+            assert coded(seal(api, "run-0003", version), 409, "run_ended")["end_reason"] == "dispatcher"
+
+        # The seal's transaction starts with the sweep, and a refusal is raised once it has committed (spec 7, 7.4).
+        # Four late runs, registered at late_at as the dispatcher registers runs launched earlier: run-0005 with its
+        # cut-off 60 s later, run-0008 with its cut-off 130 s later, run-0006 and run-0007 launched at late_at. Each
+        # claim that lapses has no repair request between its lapse and a seal (keep_alive only heartbeats).
+        late_at = EXTENDED - 10
+        assert clock.elapsed == late_at
+        late = claims_of(project_id, 8)[4:]
+        heartbeats(api, late)
+        started_ago = {"run-0005": BUDGET - 70, "run-0006": 0, "run-0007": 0, "run-0008": BUDGET - 140}
+        for (run_id, ago), (_project, intent_id, worker) in zip(started_ago.items(), late, strict=True):
+            register(api, run_id, wrapper_body(project_id, intent_id, worker, started_seconds_ago=ago))
+        assert [run_detail(api, f"run-{number:04d}")["window"]["review_accept_until"] for number in (5, 8)] == [
+            at(late_at + 60),
+            at(late_at + 130),
+        ]
+        alive = list(late)
+
+        # run-0005's seal past its cut-off, the first repair request since its claim lapsed, is refused run_ended: its
+        # sweep ended the run (claim_lost), which it would otherwise have sealed. The sweep's not-reviewed record (the
+        # run was alive after its window closed) and that record's line are kept.
+        alive.remove(late[0])
+        keep_alive(api, clock, alive, late_at + 70)
+        assert run_row("run-0005")["ended_at"] is None
+        caplog.clear()
+        assert coded(seal(api, "run-0005", 1), 409, "run_ended")["end_reason"] == "claim_lost"
+        assert run_row("run-0005")["state"] == "ended"
+        assert ending("run-0005") == ("claim_lost", at(late_at + 70), at(late_at))
+        assert reviews_of("run-0005") == [(1, "server", "not_reviewed")]
+        assert repair_lines(caplog) == [
+            f"repair window not reviewed run=run-0005 project={project_id} intent=i005 window=1 why=agent_not_seen"
+        ]
+
+        # A seal refused too_early, the first repair request since run-0006's claim lapsed and run-0008's cut-off
+        # passed, keeps the sweep's ending of run-0006 and its not-reviewed record of run-0008, with that record's line.
+        alive.remove(late[1])
+        keep_alive(api, clock, alive, late_at + 140)
+        caplog.clear()
+        coded(seal(api, "run-0007", 1), 409, "too_early")
+        assert ending("run-0006") == ("claim_lost", at(late_at + 140), at(late_at + 70))
+        assert reviews_of("run-0008") == [(1, "server", "not_reviewed")]
+        assert repair_lines(caplog) == [
+            f"repair window not reviewed run=run-0008 project={project_id} intent=i008 window=1 why=agent_not_seen"
+        ]
+        # So does a seal refused 404, the first repair request since run-0008's claim lapsed.
+        alive.remove(late[3])
+        keep_alive(api, clock, alive, late_at + 210)
+        coded(seal(api, "run-0099", 1), 404, "run_not_found")
+        assert ending("run-0008") == ("claim_lost", at(late_at + 210), at(late_at + 140))
+
+        # run_ended comes before too_early too: run-0007, ended long before its cut-off.
+        exit_end(api, "run-0007", exited_seconds_ago=0)
+        assert coded(seal(api, "run-0007", 1), 409, "run_ended")["end_reason"] == "dispatcher"
+        assert [run_row(f"run-{number:04d}")["state"] for number in (5, 6, 7, 8)] == ["ended"] * 4
+
+
+# --------------------------------------------------------------------------- P3S17: the apply status (spec 6.4)
+
+# The runs of P3S17. Each but the last two is granted one slice in window 1 (granted_version 2, previous_deadline_at
+# the budget's end); "refused" is an extend that the apply step refused, "continue" a continue, which has no status.
+STATUS_RUNS = [
+    "synced",
+    "lower",
+    "plus_30",
+    "minus_10",
+    "plus_31",
+    "minus_11",
+    "finished",
+    "cancelled",
+    "lapsed",
+    "lapsed_synced",
+    "lapsed_reported",
+    "superseded",
+    "superseded_reported",
+    "refused",
+    "continue",
+]
+# The runs whose dispatcher reports the granted version written while they run.
+REPORTED = ["synced", "plus_30", "minus_10", "plus_31", "minus_11", "finished", "cancelled", "lapsed_synced"]
+# Each run's status once it has ended.
+FINAL_STATUS: dict[str, str | None] = {
+    "synced": "applied",  # timed out a slice later
+    "lower": "not_delivered",  # its exit report gave a lower applied_version
+    "plus_30": "not_delivered",  # timed out 30 s after its earlier deadline
+    "minus_10": "not_delivered",  # timed out 10 s before it
+    "plus_31": "applied",  # 31 s after it
+    "minus_11": "applied",  # 11 s before it
+    "finished": "applied",  # finished by itself, inside those 40 s
+    "cancelled": "applied",  # cancelled, inside those 40 s
+    "lapsed": "not_delivered",  # ended by the sweep, the version never reported written
+    "lapsed_synced": "not_delivered",  # ended by the sweep, then its late exit report: timed out at its earlier deadline
+    "superseded": "not_delivered",  # ended by its worker's next attempt, the version never reported written
+    # Ended by the sweep, and by its worker's next attempt, before the dispatcher could report the version written (its
+    # syncs failed); then its late exit report gives it: timed out a slice later, and finished by itself.
+    "lapsed_reported": "applied",
+    "superseded_reported": "applied",
+    "refused": "refused",
+    "continue": None,
+}
+
+
+# P3S17
+@pytest.mark.parametrize("mode", MODES)
+def test_apply_status_through_the_end(mode: str, tmp_path: Path, clock: Clock) -> None:
+    with phase3_server(tmp_path, mode) as api:
+        project_id = create_project(api, intents=len(STATUS_RUNS))
+        claims = dict(zip(STATUS_RUNS, claims_of(project_id, len(STATUS_RUNS)), strict=True))
+        runs = {name: f"run-{name}" for name in STATUS_RUNS}
+        heartbeats(api, list(claims.values()))
+        for name in STATUS_RUNS:
+            _project, intent_id, worker = claims[name]
+            register(api, runs[name], wrapper_body(project_id, intent_id, worker))
+        alive = dict(claims)
+
+        def keep(until: float) -> None:
+            keep_alive(api, clock, list(alive.values()), until)
+
+        def statuses() -> dict[str, tuple[Any, Any]]:
+            return {name: apply_statuses(runs[name]) for name in STATUS_RUNS}
+
+        keep(OPENS + 2)
+        for name in STATUS_RUNS:
+            body = review_body(OPENS + 2, decision="continue" if name == "continue" else "extend")
+            response = post_review(api, runs[name], body)
+            assert response.status_code == 201, response.text
+        keep(OPENS + 10)
+        refused = {"mode": "apply", "applied": False, "apply_status": "refused", "refused_by": "limit_extended_runs"}
+        mark_review(runs["refused"], OPENS + 10, refused)
+        granted = [name for name in STATUS_RUNS if name not in ("refused", "continue")]
+        for name in granted:
+            grant_in_table(runs[name], OPENS + 10)
+        expected: dict[str, tuple[Any, Any]] = {name: ("granted", "granted") for name in granted}
+        expected["refused"] = ("refused", "refused")
+        expected["continue"] = (None, None)
+        assert statuses() == expected
+
+        # While the run is open: a sync of the version before leaves a grant granted, and a refused extend refused; the
+        # sync that reports the granted version written makes it applied, in the stored detail and in the issue.
+        keep(OPENS + 15)
+        for name in STATUS_RUNS:
+            sync_answer(sync(api, runs[name], 1))
+        assert statuses() == expected
+        for name in REPORTED:
+            sync_answer(sync(api, runs[name], 2))
+            expected[name] = ("applied", "applied")
+        assert statuses() == expected
+        assert review_issue(runs["synced"])["updated_at"] == at(OPENS + 15)
+
+        # A run that the sweep ends, its claim lapsed: not delivered if the version was never reported written, applied
+        # if it was. A run its worker's next attempt supersedes: not delivered.
+        for name in ("lapsed", "lapsed_synced", "lapsed_reported"):
+            del alive[name]
+        keep(OPENS + 80)
+        poll(api)
+        assert [run_row(runs[name])["end_reason"] for name in ("lapsed", "lapsed_synced")] == ["claim_lost"] * 2
+        expected.update(lapsed=("not_delivered", "not_delivered"), lapsed_synced=("applied", "applied"))
+        assert run_row(runs["lapsed_reported"])["end_reason"] == "claim_lost"
+        expected["lapsed_reported"] = ("not_delivered", "not_delivered")
+        _project, intent_id, worker = claims["superseded"]
+        register(api, "run-superseded-again", wrapper_body(project_id, intent_id, worker))
+        assert run_row(runs["superseded"])["end_reason"] == "superseded"
+        expected["superseded"] = ("not_delivered", "not_delivered")
+        _project, intent_id, worker = claims["superseded_reported"]
+        register(api, "run-superseded_reported-again", wrapper_body(project_id, intent_id, worker))
+        assert run_row(runs["superseded_reported"])["end_reason"] == "superseded"
+        expected["superseded_reported"] = ("not_delivered", "not_delivered")
+        assert statuses() == expected
+
+        # The exit reports, in time order, each with exited_seconds_ago 0, so its exit time is its receive time. The
+        # earlier deadline, previous_deadline_at, is the budget's end: a run that timed out from 10 s before it to 30 s
+        # after it ended there, so its wrapper never took the line (not delivered); one that timed out a slice later,
+        # finished by itself or was cancelled took it.
+        plus_30_detail = stored_review(runs["plus_30"])
+
+        def exit_report(name: str, when: int, *, timed_out: bool, returncode: int, **fields: Any) -> None:
+            keep(when)
+            end(api, runs[name], timed_out=timed_out, returncode=returncode, exited_seconds_ago=0, **fields)
+            alive.pop(name, None)
+
+        exit_report("minus_11", BUDGET - 11, timed_out=True, returncode=124, cancelled=False, applied_version=2)
+        exit_report("minus_10", BUDGET - 10, timed_out=True, returncode=124, cancelled=False, applied_version=2)
+        exit_report("cancelled", BUDGET + 5, timed_out=False, returncode=-15, cancelled=True, applied_version=2)
+        # The late exit report of a run the sweep ended corrects its last_alive_at to its exit time (Phase 2's /end):
+        # timed out 5 s after its earlier deadline, so not delivered after all.
+        exit_report("lapsed_synced", BUDGET + 5, timed_out=True, returncode=124, cancelled=False, applied_version=2)
+        assert run_row(runs["lapsed_synced"])["last_alive_at"] == at(BUDGET + 5)
+        exit_report("finished", BUDGET + 10, timed_out=False, returncode=0, cancelled=False, applied_version=2)
+        exit_report("plus_30", BUDGET + 30, timed_out=True, returncode=124, cancelled=False, applied_version=2)
+        exit_report("plus_31", BUDGET + 31, timed_out=True, returncode=124, cancelled=False, applied_version=2)
+        exit_report("refused", BUDGET + 40, timed_out=True, returncode=124, cancelled=False, applied_version=1)
+        exit_report("continue", BUDGET + 40, timed_out=True, returncode=124, cancelled=False, applied_version=1)
+        exit_report("lower", BUDGET + 100, timed_out=False, returncode=0, cancelled=False, applied_version=1)
+
+        # The late exit report of a run that the sweep or a supersede ended before its dispatcher could report the
+        # granted version written (its syncs failed) still raises applied_version (spec 7.5), and with it the status
+        # moves from not_delivered to applied, in the stored detail and in the issue: the run did not end at its earlier
+        # deadline. Here one finished by itself 100 s after that deadline, and one timed out a slice later.
+        def late_exit_report(name: str, when: int, *, timed_out: bool, returncode: int) -> None:
+            assert (run_row(runs[name])["applied_version"], apply_statuses(runs[name])) == (1, ("not_delivered",) * 2)
+            exit_report(name, when, timed_out=timed_out, returncode=returncode, cancelled=False, applied_version=2)
+            assert (run_row(runs[name])["applied_version"], apply_statuses(runs[name])) == (2, ("applied",) * 2)
+
+        late_exit_report("superseded_reported", BUDGET + 100, timed_out=False, returncode=0)
+        assert apply_statuses(runs["synced"]) == ("applied", "applied")
+        exit_report("synced", EXTENDED + 6, timed_out=True, returncode=124, cancelled=False, applied_version=2)
+        late_exit_report("lapsed_reported", EXTENDED + 6, timed_out=True, returncode=124)
+        final = {name: (status, status) for name, status in FINAL_STATUS.items()}
+        assert statuses() == final
+        # Only the status changes in the stored detail.
+        assert stored_review(runs["plus_30"]) == {**plus_30_detail, "apply_status": "not_delivered"}
+
+        # The outcome /end changes none of them.
+        for name in STATUS_RUNS:
+            outcome_end(api, runs[name], "success")
+        assert statuses() == final
+
+
+# --------------------------------------------------------------------------- P3S18: /end's fields (spec 7.5, 8.3)
+
+
+# P3S18
+@pytest.mark.parametrize("mode", MODES)
+def test_end_fields(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture) -> None:
+    capture_repair_logs(caplog)
+    with phase3_server(tmp_path, mode) as api:
+        # run-0001 is on the forward path; the others on the wrapper path, run-0004 extended.
+        project_id = create_project(api, intents=6)
+        claims = claims_of(project_id, 6)
+        heartbeats(api, claims)
+        for number, (_project, intent_id, worker) in enumerate(claims, start=1):
+            forward = number == 1
+            body = run_body(project_id, intent_id, worker) if forward else wrapper_body(project_id, intent_id, worker)
+            register(api, f"run-{number:04d}", body)
+        keep_alive(api, clock, claims, OPENS + 2)
+        response = post_review(api, "run-0004", review_body(OPENS + 2))
+        assert response.status_code == 201, response.text
+        keep_alive(api, clock, claims, OPENS + 10)
+        grant_in_table("run-0004", OPENS + 10)
+        now = OPENS + 20
+        keep_alive(api, clock, claims, now)
+
+        def overruns() -> list[dict[str, Any]]:
+            return table("intent_issues", "WHERE kind = 'repair_overrun'")
+
+        # Phase 2's fields as before: a forward-path run's exit report is stored as Phase 2 stores it, byte for byte,
+        # and its row keeps the four columns as registered.
+        caplog.clear()
+        exit_end(api, "run-0001", exited_seconds_ago=0.6)
+        row = run_row("run-0001")
+        assert row["outcome_json"] == '{"timed_out": false, "cancelled": false, "returncode": 0}'
+        assert (row["end_reason"], row["ended_at"], row["last_alive_at"]) == ("dispatcher", at(now), at(now - 1))
+        assert [row[name] for name in PHASE3_COLUMNS] == [None, None, 1, SLICE]
+        assert repair_lines(caplog) == [
+            f"repair run ended run=run-0001 project={project_id} intent=i001 reason=dispatcher outcome=None"
+        ]
+
+        # A wrapper-path run that overran: applied_version and deadline_overrun stored beside Phase 2's three fields,
+        # and one repair_overrun issue for the run, with its deadline, start, budget, slices and applied version
+        # (spec 8.3), logged once committed.
+        caplog.clear()
+        overran = {"timed_out": True, "cancelled": False, "returncode": 124, "exited_seconds_ago": 0}
+        end(api, "run-0002", **overran, applied_version=1, deadline_overrun=True)
+        assert run_row("run-0002")["outcome_json"] == (
+            '{"timed_out": true, "cancelled": false, "returncode": 124, "applied_version": 1, "deadline_overrun": true}'
+        )
+        overrun = {
+            "deadline_at": at(BUDGET),
+            "run_started_at": at(0),
+            "budget_seconds": BUDGET,
+            "slices_used": 0,
+            "applied_version": 1,
+        }
+        assert [
+            (issue["project_id"], issue["intent_id"], issue["run_id"], json.loads(issue["detail_json"]))
+            for issue in overruns()
+        ] == [(project_id, "i002", "run-0002", overrun)]
+        assert (overruns()[0]["created_at"], overruns()[0]["updated_at"]) == (at(now), at(now))
+        assert repair_lines(caplog) == [
+            f"repair run ended run=run-0002 project={project_id} intent=i002 reason=dispatcher outcome=None",
+            "repair run overrun recorded run=run-0002",
+        ]
+        # Once per run: a retried exit report, and the outcome /end, add none.
+        keep_alive(api, clock, claims, now + 5)
+        end(api, "run-0002", **overran, applied_version=1, deadline_overrun=True)
+        assert outcome_end(api, "run-0002", "success")["outcome"] == "success"
+        assert len(overruns()) == 1
+        assert repair_lines(caplog, "repair run overrun") == ["repair run overrun recorded run=run-0002"]
+        # The issue reaches the intent's issues as every kind does, and validates against IntentIssue.
+        project = api.get(f"/projects/{project_id}").json()
+        intent = next(item for item in project["intents"] if item["id"] == "i002")
+        issue = next(item for item in intent["issues"] if item["kind"] == "repair_overrun")
+        assert (issue["run_id"], issue["detail"]) == ("run-0002", overrun)
+        assert IntentIssue.model_validate(issue).model_dump() == issue
+
+        # An extended run's exit report: applied_version takes the higher reported version, deadline_overrun false is
+        # stored and records no issue, and the apply status follows (finished by itself: applied).
+        end(api, "run-0004", timed_out=False, cancelled=False, returncode=0, exited_seconds_ago=0, applied_version=2)
+        end(api, "run-0004", timed_out=False, cancelled=False, returncode=0, deadline_overrun=False)
+        row = run_row("run-0004")
+        assert (row["applied_version"], row["version"], row["updated_at"]) == (2, 2, at(now + 5))
+        assert json.loads(row["outcome_json"]) == {
+            "timed_out": False,
+            "cancelled": False,
+            "returncode": 0,
+            "applied_version": 2,
+        }
+        assert apply_statuses("run-0004") == ("applied", "applied")
+        end(api, "run-0003", timed_out=False, cancelled=False, returncode=0, applied_version=1, deadline_overrun=False)
+        assert json.loads(run_row("run-0003")["outcome_json"])["deadline_overrun"] is False
+        assert [issue["run_id"] for issue in overruns()] == ["run-0002"]
+
+        # A version above the run's is ignored, never refused, which would lose the end: the run ends, its
+        # applied_version stays, and the exit report keeps what the dispatcher sent.
+        response = api.post(
+            "/repair/runs/run-0005/end",
+            json={**overran, "applied_version": 5},
+            headers=DISPATCHER,
+        )
+        assert response.status_code == 200, response.text
+        row = run_row("run-0005")
+        assert (row["ended_at"], row["applied_version"], row["version"]) == (at(now + 5), 1, 1)
+        assert json.loads(row["outcome_json"])["applied_version"] == 5
+
+        # Values the model refuses: FastAPI's 422, never a 500, also for an array or an object nested as deep as
+        # json.loads reads, which is not echoed; nothing is written.
+        stored = (table("repair_runs"), table("intent_issues"))
+        refused_values = [
+            ("applied_version", 0),
+            ("applied_version", -1),
+            ("applied_version", 1.5),
+            ("applied_version", "two"),
+            ("applied_version", [2]),
+            ("deadline_overrun", "maybe"),
+            ("deadline_overrun", [True]),
+            ("deadline_overrun", {"overran": True}),
+        ]
+        for field, value in refused_values:
+            response = api.post("/repair/runs/run-0006/end", json={**overran, field: value}, headers=DISPATCHER)
+            assert validation_locs(response) == [["body", field]], (field, value)
+        type_errors = {
+            "applied_version": {"type": "int_type", "msg": "Input should be a valid integer"},
+            "deadline_overrun": {"type": "bool_type", "msg": "Input should be a valid boolean"},
+        }
+        for field, error in type_errors.items():
+            for depth, literal in deep_literals():
+                text = json.dumps({**overran, field: "__deep__"}).replace('"__deep__"', literal)
+                response = raw_post(api, "/repair/runs/run-0006/end", text)
+                assert response.status_code == 422, (field, depth)
+                assert response.json() == {"detail": [{**error, "loc": ["body", field]}]}, (field, depth)
+        assert (table("repair_runs"), table("intent_issues")) == stored
+
+        # Only on an exit report (spec 7.5): an /end without one, which ends the run as in Phase 2, stores neither
+        # field and records no overrun.
+        end(api, "run-0006", outcome="success", applied_version=1, deadline_overrun=True)
+        row = run_row("run-0006")
+        assert (row["end_reason"], row["outcome"], row["outcome_json"]) == ("dispatcher", "success", None)
+        assert [issue["run_id"] for issue in overruns()] == ["run-0002"]
+
+
+# --------------------------------------------------------------------------- P3S25: the token before the body
+
+
+class Monotonic:
+    """repair_auth's clock for the failure line's rate limit, moved by the test."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+# P3S25
+def test_new_routes_check_their_token_before_the_body(
+    tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture_repair_logs(caplog)
+    monotonic = Monotonic()
+    monkeypatch.setattr(repair_auth, "_monotonic", monotonic)
+    # ENDPOINTS holds both names, which each route declares as its check (spec 7, 7.10).
+    names = {"runs.list", "runs.get", "runs.review", "runs.register", "runs.end", "runs.sync", "runs.seal"}
+    assert names == repair_auth.ENDPOINTS
+    declared = {
+        route.path: [repair_auth.requirement_of(depends.dependency) for depends in route.dependencies]
+        for route in repair_router.router.routes
+        if isinstance(route, APIRoute) and route.path.endswith(("/sync", "/seal"))
+    }
+    assert declared == {
+        "/repair/runs/{run_id}/sync": [("dispatcher", "runs.sync")],
+        "/repair/runs/{run_id}/seal": [("dispatcher", "runs.seal")],
+    }
+    with phase3_server(tmp_path, "apply") as api:
+        project_id = create_project(api, intents=1)
+        heartbeats(api, claims_of(project_id, 1))
+        register(api, "run-0001", wrapper_body(project_id, "i001", "w1"))
+        stored = table("repair_runs")
+        for path, name in (("sync", "runs.sync"), ("seal", "runs.seal")):
+            url = f"/repair/runs/run-0001/{path}"
+            monotonic.now += 61
+            caplog.clear()
+            # A body that is not JSON, with no token, the agent's, a wrong one or one cut short: the coded 401, never
+            # FastAPI's 422, and the failure line that names the endpoint, once in 60 s. So for a whole body that is not
+            # a JSON object (an array nested deeper than Python's recursion limit, bytes that are not UTF-8 sent as
+            # text or with no content type, JSON sent as text), which is never read.
+            for headers in (
+                {},
+                AGENT,
+                {repair_auth.AUTH_HEADER: "w" * 40},
+                {repair_auth.AUTH_HEADER: DISPATCHER_TOKEN[:-1]},
+            ):
+                for content in NOT_JSON:
+                    response = api.post(url, content=content, headers={**headers, "Content-Type": "application/json"})
+                    detail = coded(response, 401, "unauthorized")
+                    assert set(detail) == {"code", "message"}, (url, content)
+                for content, content_type in ODD_BODIES:
+                    detail = coded(post_body(api, url, content, content_type, headers), 401, "unauthorized")
+                    assert set(detail) == {"code", "message"}, (url, content[:8], content_type)
+            assert records(caplog, AUTH_LOGGER) == [
+                (logging.WARNING, f"repair auth failed role=dispatcher endpoint={name}")
+            ]
+            # With the token the body is read: FastAPI's own 422 for a body that is not JSON, and for a whole body that
+            # is not a JSON object, without its input (spec 12.3), never a 500.
+            for content in NOT_JSON:
+                response = api.post(url, content=content, headers={**DISPATCHER, "Content-Type": "application/json"})
+                assert response.status_code == 422, response.text
+                assert response.json()["detail"][0]["type"] == "json_invalid", response.text
+            for content, content_type in ODD_BODIES:
+                response = post_body(api, url, content, content_type)
+                assert (response.status_code, response.json()) == (422, {"detail": [NOT_AN_OBJECT]}), content_type
+        assert table("repair_runs") == stored
+
+        # Fail closed: with no dispatcher token configured, 503 token_not_configured, the token included, whatever the
+        # body.
+        repair_auth.configure_tokens(AGENT_TOKEN, None)
+        for path in ("sync", "seal"):
+            for headers in ({}, DISPATCHER, AGENT):
+                for content in NOT_JSON:
+                    response = api.post(
+                        f"/repair/runs/run-0001/{path}",
+                        content=content,
+                        headers={**headers, "Content-Type": "application/json"},
+                    )
+                    coded(response, 503, "token_not_configured")
+                for content, content_type in ODD_BODIES:
+                    response = post_body(api, f"/repair/runs/run-0001/{path}", content, content_type, headers)
+                    coded(response, 503, "token_not_configured")
+        assert table("repair_runs") == stored
+
+
+# --------------------------------------------------------------------------- P3S26: the response models
+
+# GET /repair/settings' keys in spec 7.6's order: Phase 2's ten, then Phase 3's four.
+SETTINGS_KEYS = [
+    "shadow",
+    "slice_seconds",
+    "max_extensions_per_run",
+    "max_extended_runs",
+    "max_detached_per_project",
+    "max_detached_total",
+    "max_detached_seconds",
+    "review",
+    "roles_configured",
+    "agent_last_seen_at",
+    "max_extensions_per_intent",
+    "apply_requested",
+    "apply_blocked_by",
+    "owner_code",
+]
+REVIEW_ANSWER_KEYS = {"created", "mode", "applied", "review", "issue"}
+REVIEW_RECORD_KEYS = {"run_id", "window", "review_id", "source", "decision", "issue_id", "created_at"}
+ISSUE_KEYS = {"id", "kind", "run_id", "detail", "created_at", "updated_at"}
+
+
+def model_answer(model: Any, answer: dict[str, Any]) -> dict[str, Any]:
+    """`answer`, after checking that it validates against `model` and that the model dumps it back as it is."""
+    assert model.model_validate(answer).model_dump(by_alias=True) == answer, model
+    return answer
+
+
+# P3S26
+@pytest.mark.parametrize("mode", MODES)
+def test_response_models_carry_every_key(mode: str, tmp_path: Path, clock: Clock) -> None:
+    with phase3_server(tmp_path, mode) as api:
+        # The settings: Phase 2's ten keys in their order, then Phase 3's four (spec 7.6).
+        settings = model_answer(RepairSettingsView, api.get("/repair/settings").json())
+        assert list(settings) == SETTINGS_KEYS
+
+        # Register answers. run-0001 to run-0003 take the reviews below, run-0004 is extended, run-0005 is on the
+        # forward path.
+        project_id = create_project(api, intents=5)
+        claims = claims_of(project_id, 5)
+        heartbeats(api, claims)
+        for number, (_project, intent_id, worker) in enumerate(claims, start=1):
+            forward = number == 5
+            body = run_body(project_id, intent_id, worker) if forward else wrapper_body(project_id, intent_id, worker)
+            response = put_run(api, f"run-{number:04d}", body)
+            assert response.status_code == 201, response.text
+            answer = model_answer(RunRegisterResponse, response.json())
+            assert set(answer["run"]) == RUN_VIEW_KEYS and set(answer["run"]["window"]) == WINDOW_KEYS
+
+        # Review answers in this mode, the reviews as the agent sends them with the pin (an extend, a continue and a
+        # detach), each recorded (201) and replayed (200).
+        keep_alive(api, clock, claims, OPENS + 2)
+        for run_id, decision in (("run-0001", "extend"), ("run-0002", "continue"), ("run-0003", "detach")):
+            body = review_body(
+                OPENS + 2, decision=decision, review_id=f"rv-{decision}-0123456789", reviewer_pinned=True
+            )
+            for status in (201, 200):
+                response = post_review(api, run_id, body)
+                assert response.status_code == status, response.text
+                answer = model_answer(ReviewResponse, response.json())
+                assert set(answer) == REVIEW_ANSWER_KEYS and set(answer["review"]) == REVIEW_RECORD_KEYS
+                assert answer["issue"] is not None and set(answer["issue"]) == ISSUE_KEYS
+        response = post_review(api, "run-0004", review_body(OPENS + 2, review_id="rv-extend-in-table-0123456789"))
+        assert response.status_code == 201, response.text
+        keep_alive(api, clock, claims, OPENS + 10)
+        grant_in_table("run-0004", OPENS + 10)
+
+        # Sync and seal answers, and the sync fields of a seal's 409 stale_version.
+        for run_id, version in (("run-0004", 1), ("run-0004", 2), ("run-0005", 1)):
+            sync_answer(sync(api, run_id, version))
+        detail = coded(seal(api, "run-0004", 1), 409, "stale_version")
+        fields = {key: value for key, value in detail.items() if key not in ("code", "message")}
+        assert list(fields) == SYNC_KEYS
+        model_answer(SyncResponse, fields)
+        keep_alive(api, clock, claims, ACCEPT_UNTIL)
+        sync_answer(seal(api, "run-0002", run_row("run-0002")["version"]))
+
+        # Run views: the listing, a run's detail (sealed, extended, on the forward path), and /end's answers.
+        listed = model_answer(RunListResponse, poll(api, include_ended=True))
+        assert all(set(run) == RUN_VIEW_KEYS and set(run["window"]) == WINDOW_KEYS for run in listed["runs"])
+        for number in range(1, 6):
+            detail = model_answer(RunDetailView, get_run(api, f"run-{number:04d}"))
+            assert set(detail) == RUN_VIEW_KEYS
+        assert get_run(api, "run-0002")["state"] == "sealed"
+        response = api.post(
+            "/repair/runs/run-0004/end",
+            json={
+                "timed_out": True,
+                "cancelled": False,
+                "returncode": 124,
+                "applied_version": 2,
+                "deadline_overrun": True,
+            },
+            headers=DISPATCHER,
+        )
+        assert response.status_code == 200, response.text
+        assert set(model_answer(RunEndResponse, response.json())["run"]) == RUN_VIEW_KEYS

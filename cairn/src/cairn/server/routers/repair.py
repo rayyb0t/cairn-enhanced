@@ -1,8 +1,9 @@
 """Repair layer (shadow mode): the repair endpoints.
 
-The run endpoints need a role token (cairn.server.repair_auth): the dispatcher registers and ends runs, and the repair
-agent lists the runs, reads one and posts its review. The Repair switch and the read-only repair settings are open,
-like every endpoint on main. No existing endpoint is changed.
+The run endpoints need a role token (cairn.server.repair_auth): the dispatcher registers, syncs, seals and ends runs
+(sync and seal are Phase 3's, for runs on the wrapper path), and the repair agent lists the runs, reads one and posts
+its review. The Repair switch and the read-only repair settings are open, like every endpoint on main. No existing
+endpoint is changed.
 
 Each run endpoint works in one BEGIN IMMEDIATE transaction that starts with the sweep (for /end, the sweep follows the
 ending), and raises a refusal only once that transaction has committed, so the sweep's endings and records stand
@@ -15,8 +16,10 @@ from FastAPI's own {"detail": "Not Found"} for an unknown route. The switch, whi
 handler is added: one on the app would change the 422 body of every existing endpoint. The repair routes alone use
 RepairRoute, which checks a run route's token before FastAPI reads the body, so that a refused token is always the
 coded 401 or 503, and makes FastAPI's 422 writable when the body holds NaN, Infinity or a lone surrogate, which
-json.loads accepts and the models refuse, or an array or object nested past Python's recursion limit in the register's
-ceiling or seal margin, rather than a 500.
+json.loads accepts and the models refuse, or an array or object nested past Python's recursion limit in one of Phase
+3's number or boolean fields (the register's ceiling and seal margin, and the new fields of the sync, the seal and
+/end), rather than a 500; on Phase 3's sync and seal also when the whole body is such an array, or bytes that are not
+UTF-8 sent without a JSON content type.
 """
 
 from __future__ import annotations
@@ -52,6 +55,8 @@ from cairn.server.repair import (
     log_after_commit,
     loggable_name,
     parse_time,
+    raise_applied_version,
+    recompute_apply_status,
     record_agent_poll,
     record_agent_review,
     repair_lapse_seconds,
@@ -61,11 +66,13 @@ from cairn.server.repair import (
     review_rules,
     run_view,
     runs_page,
+    seal_run,
     seconds_since,
     server_now,
     settings_constants,
     settle_window,
     sweep,
+    sync_view,
 )
 from cairn.server.repair_auth import (
     require_agent,
@@ -75,7 +82,6 @@ from cairn.server.repair_auth import (
     verify_request,
 )
 from cairn.server.repair_models import (
-    CEILING_FIELDS,
     MAX_SECONDS,
     RepairSettingsView,
     ReviewRequest,
@@ -86,6 +92,9 @@ from cairn.server.repair_models import (
     RunListResponse,
     RunRegisterRequest,
     RunRegisterResponse,
+    SealRequest,
+    SyncRequest,
+    SyncResponse,
     UpdateProjectRepairRequest,
     valid_run_id,
 )
@@ -99,8 +108,6 @@ from cairn.server.services import (
 
 # The same logger as cairn.server.repair: every server repair line but the token lines goes through it.
 LOG = logging.getLogger("cairn.server.repair")
-# Where FastAPI's 422 places the register's ceiling and seal margin (repair_models.CEILING_FIELDS).
-CEILING_LOCS = frozenset(("body", name) for name in CEILING_FIELDS)
 
 
 def _json_safe(value: Any) -> Any:
@@ -118,12 +125,29 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _echoed(error: dict[str, Any]) -> dict[str, Any]:
-    """`error` as the 422 echoes it: without its input when that is an array or an object in the register's ceiling or
-    seal margin, which the model refuses before walking it; json.loads reads one nested far past Python's recursion
-    limit, which _json_safe and the answer's encoding would reach (spec 7.1, 12.3). Every other error as it is.
+def _not_echoed(route: APIRoute) -> frozenset[tuple[str, ...]]:
+    """Where FastAPI's 422 places the route's body fields that its model refuses as an array or an object before walking
+    them (the model's SCALAR_FIELDS: the register's ceiling and seal margin, the sync's, the seal's and /end's Phase 3
+    fields), and the whole body, where the model says so (WHOLE_BODY_NOT_ECHOED: the sync's and the seal's). Each
+    route has its own: a review's expected_version, and the whole body of Phase 2's routes, keep Phase 2's echo.
     """
-    if tuple(error.get("loc", ())) in CEILING_LOCS and isinstance(error.get("input"), list | dict):
+    body = route.body_field
+    model = body.field_info.annotation if body is not None else None
+    locations: set[tuple[str, ...]] = {("body", name) for name in getattr(model, "SCALAR_FIELDS", ())}
+    if getattr(model, "WHOLE_BODY_NOT_ECHOED", False):
+        locations.add(("body",))
+    return frozenset(locations)
+
+
+def _echoed(error: dict[str, Any], not_echoed: frozenset[tuple[str, ...]]) -> dict[str, Any]:
+    """`error` as the 422 echoes it: without its input when that is an array, an object or raw bytes at one of the
+    route's locations that are not echoed (_not_echoed). json.loads reads an array or an object nested far past
+    Python's recursion limit, which _json_safe and the answer's encoding would reach, and the input of a body sent
+    without a JSON content type is its raw bytes, which the answer's encoding decodes as UTF-8, so bytes that are not
+    UTF-8 would fail it: either would be a 500 (spec 7.1, 12.3). Only a whole body can be raw bytes. Every other error
+    as it is.
+    """
+    if tuple(error.get("loc", ())) in not_echoed and isinstance(error.get("input"), list | dict | bytes):
         return {key: value for key, value in error.items() if key != "input"}
     return error
 
@@ -142,9 +166,10 @@ class RepairRoute(APIRoute):
     json.loads accepts them and the models refuse them (allow_inf_nan=False; pydantic refuses a lone surrogate in a
     field with any rule), but FastAPI's 422 echoes each refused value as its `input`, and Starlette's JSONResponse can
     write neither a non-finite number nor a lone surrogate, so the 422 would become a 500. Here such a number is echoed
-    as its JSON literal, a string, and a lone surrogate as U+FFFD; an array or an object in the register's ceiling or
-    seal margin, which can be nested past Python's recursion limit, is not echoed (_echoed); every other part of the
-    422 is FastAPI's.
+    as its JSON literal, a string, and a lone surrogate as U+FFFD; an array or an object in one of the route's Phase 3
+    number or boolean fields, which can be nested past Python's recursion limit, is not echoed, nor, on the sync and the
+    seal, a whole body that is an array, an object or raw bytes, which need not be UTF-8 (_echoed); every other part of
+    the 422 is FastAPI's.
     """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -155,6 +180,7 @@ class RepairRoute(APIRoute):
             for found in (requirement_of(depends.dependency) for depends in self.dependencies)
             if found is not None
         ]
+        not_echoed = _not_echoed(self)
 
         async def route_handler(request: Request) -> Response:
             for role, endpoint in requirements:
@@ -162,7 +188,7 @@ class RepairRoute(APIRoute):
             try:
                 return await handler(request)
             except RequestValidationError as error:
-                errors = [_json_safe(_echoed(item)) for item in error.errors()]
+                errors = [_json_safe(_echoed(item, not_echoed)) for item in error.errors()]
                 raise RequestValidationError(errors, body=error.body) from error
 
         return route_handler
@@ -400,6 +426,96 @@ def post_run_end(run_id: str, body: RunEndRequest) -> dict[str, Any]:
     return {"run": view}
 
 
+# --------------------------------------------------------------------------- POST /repair/runs/{run_id}/sync and /seal
+
+
+@router.post(
+    "/repair/runs/{run_id}/sync",
+    response_model=SyncResponse,
+    dependencies=[Depends(require_dispatcher("runs.sync"))],
+)
+def post_sync(run_id: str, body: SyncRequest) -> dict[str, Any]:
+    """The dispatcher's sync on the wrapper path, every runtime.interval (spec 7.3): it reports the highest version it
+    has written to the run's deadline file, and reads the run's deadline by the server's clock. The applied version
+    only rises, and the apply status of the run's extension follows it. It does not check the switch, so a run switched
+    off mid-run keeps a deadline already granted, and it answers an ended run too, as ended. Today's heartbeat and its
+    reply do not change.
+    """
+    refusal: RepairError | None = None
+    answer: dict[str, Any] | None = None
+    with immediate_transaction() as conn:
+        now = server_now()
+        sweep(conn, now, agent_last_seen())
+        run = find_run(conn, run_id)
+        if run is None:
+            refusal = _run_not_found()
+        elif body.applied_version > run["version"]:
+            refusal = repair_error(422, "bad_applied_version", "applied_version must not exceed the run's version")
+        else:
+            if raise_applied_version(conn, run_id, body.applied_version, now):
+                recompute_apply_status(conn, run_id, now)
+            synced = find_run(conn, run_id)
+            answer = sync_view(synced, now) if synced is not None else None
+    if refusal is not None:
+        raise refusal
+    if answer is None:
+        raise _run_not_found()
+    return answer
+
+
+@router.post(
+    "/repair/runs/{run_id}/seal",
+    response_model=SyncResponse,
+    dependencies=[Depends(require_dispatcher("runs.seal"))],
+)
+def post_seal(run_id: str, body: SealRequest) -> dict[str, Any]:
+    """The dispatcher's seal on the wrapper path, once its own estimate of the time left reaches the run's seal margin
+    (spec 7.4): accepted only at the run's version, and at or after the current window's cut-off by the server's own
+    clock, so a sealed run is always past its cut-off and no extension landed unseen. Sealing again is a no-op, and the
+    version never changes. Nothing depends on a seal arriving.
+    """
+    refusal: RepairError | None = None
+    answer: dict[str, Any] | None = None
+    with immediate_transaction() as conn:
+        now = server_now()
+        sweep(conn, now, agent_last_seen())
+        run = find_run(conn, run_id)
+        if run is None:
+            refusal = _run_not_found()
+        else:
+            refusal = _seal_refusal(run, body, now)
+            if refusal is None:
+                seal_run(conn, run_id, run["version"], now)
+                sealed = find_run(conn, run_id)
+                answer = sync_view(sealed, now) if sealed is not None else None
+    if refusal is not None:
+        raise refusal
+    if answer is None:
+        raise _run_not_found()
+    return answer
+
+
+def _seal_refusal(run: sqlite3.Row, body: SealRequest, now: datetime) -> RepairError | None:
+    """Why a seal is refused, in spec 7.4's order after the unknown run's 404, or None: the run has ended; an extension
+    landed (another version: the answer carries the run's sync fields, its newer deadline among them); or the server's
+    clock is before the current window's cut-off.
+    """
+    if run["ended_at"] is not None:
+        return repair_error(409, "run_ended", "the run has ended", end_reason=run["end_reason"])
+    view = sync_view(run, now)
+    if body.expected_version != run["version"]:
+        return repair_error(409, "stale_version", "the run's version has changed", **view)
+    if now < current_window(run).accept_until:
+        return repair_error(
+            409,
+            "too_early",
+            "the run's cut-off has not passed",
+            remaining_seconds=view["remaining_seconds"],
+            review_accept_until=view["window"]["review_accept_until"],
+        )
+    return None
+
+
 # --------------------------------------------------------------------------- GET /repair/runs
 
 
@@ -552,6 +668,10 @@ def _review_refusal(
         return repair_error(409, "repair_disabled", "Repair is off for this project")
     if run["ended_at"] is not None:
         return repair_error(409, "run_ended", "the run has ended", end_reason=run["end_reason"])
+    if run["state"] == "sealed":
+        # Check 6a (spec 7.2). A seal is accepted only at or after the current window's cut-off, so this answers only a
+        # window with no record by then: window 2 of an extended run, or a window 1 settled with nothing recorded.
+        return repair_error(409, "sealed", "the run is sealed")
     window = current_window(run)
     if body.window != window.number:
         return repair_error(409, "wrong_window", "this is not the run's current window")
