@@ -167,6 +167,10 @@ def test_register_creates_once_and_adds_the_session_id_later(api: TestClient, cl
         "last_alive_at": None,
         "outcome": None,
         "fact_id": None,
+        "ceiling_seconds": None,
+        "seal_margin_seconds": None,
+        "applied_version": 1,
+        "slice_seconds": 600,
     }
     stored = _row(RUN)
     assert (stored["settled_window"], stored["reviewable"], json.loads(stored["locator_json"])) == (0, 1, LOCATOR)

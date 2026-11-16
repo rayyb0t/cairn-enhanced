@@ -13,6 +13,7 @@ import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic_core import PydanticKnownError
 
 from cairn.server.models import IntentIssue
 from cairn.server.repair import (
@@ -31,6 +32,10 @@ from cairn.server.repair_settings import BlockedBy
 
 # The largest budget, and so the bound of every number that enters time arithmetic.
 MAX_SECONDS = 604800
+# The register fields of a run on the wrapper path (spec 7.1), null or an integer. A JSON array or object in either is
+# refused before anything walks it, and its 422 does not echo it (routers/repair.py, RepairRoute): json.loads reads
+# arrays nested far past Python's recursion limit, which a recursive walk would reach, a 500.
+CEILING_FIELDS = ("ceiling_seconds", "seal_margin_seconds")
 # The dispatcher's run ids (uuid4 hex). A path parameter: the route checks it with valid_run_id (a coded 422).
 RUN_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{7,63}"
 # One rule for every session id (the dispatcher, this server and the copy), plus: no "..".
@@ -81,6 +86,21 @@ class RunRegisterRequest(_RepairRequest):
     started_seconds_ago: float = Field(default=0.0, ge=0)
     # Opaque to the server: stored and returned verbatim, never interpreted.
     locator: dict[LocatorKey, LocatorValue | None] = Field(default_factory=dict, max_length=8)
+    # A run on the wrapper path (spec 7.1): its outer timeout and its seal margin, both or neither, set once. The route
+    # checks their rules (a coded 422, bad_ceiling); a value that is not an integer fails the model, as any field does.
+    ceiling_seconds: int | None = None
+    seal_margin_seconds: int | None = None
+
+    @field_validator(*CEILING_FIELDS, mode="before")
+    @classmethod
+    def not_an_array_or_object(cls, value: Any) -> Any:
+        # Before _RepairRequest's surrogate pass, which a field's own validator precedes and which walks arrays and
+        # objects by recursion: an array or object in either field is refused here, at any depth, with the integer
+        # rule's own error (int_type), as pydantic gives it for any array or object. Any other value goes on to that
+        # pass and the field's rules, as before.
+        if isinstance(value, list | dict):
+            raise PydanticKnownError("int_type")
+        return value
 
     @field_validator("session_id")
     @classmethod
@@ -206,7 +226,7 @@ class _RunViewFields(BaseModel):
     deadline_at: str
     version: int
     slices_used: int
-    # running, over_budget (live past its deadline) or ended
+    # running, sealed, over_budget (live past its deadline) or ended
     state: str
     elapsed_seconds: int | None = None
     remaining_seconds: int | None = None
@@ -218,6 +238,12 @@ class _RunViewFields(BaseModel):
     last_alive_at: str | None = None
     outcome: str | None = None
     fact_id: str | None = None
+    # Phase 3 (spec 7.6), as stored: the ceiling and seal margin are NULL on the forward path, the slice for a run
+    # registered before Phase 3.
+    ceiling_seconds: int | None = None
+    seal_margin_seconds: int | None = None
+    applied_version: int
+    slice_seconds: int | None = None
 
 
 class RunView(_RunViewFields):

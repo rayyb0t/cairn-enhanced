@@ -15,7 +15,8 @@ from FastAPI's own {"detail": "Not Found"} for an unknown route. The switch, whi
 handler is added: one on the app would change the 422 body of every existing endpoint. The repair routes alone use
 RepairRoute, which checks a run route's token before FastAPI reads the body, so that a refused token is always the
 coded 401 or 503, and makes FastAPI's 422 writable when the body holds NaN, Infinity or a lone surrogate, which
-json.loads accepts and the models refuse, rather than a 500.
+json.loads accepts and the models refuse, or an array or object nested past Python's recursion limit in the register's
+ceiling or seal margin, rather than a 500.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ from cairn.server import db, repair_owner, repair_settings
 from cairn.server.models import ProjectMeta
 from cairn.server.repair import (
     DIGEST_TIME_MARGIN_SECONDS,
+    MAX_SEAL_MARGIN_SECONDS,
+    MIN_SEAL_MARGIN_SECONDS,
     agent_last_seen,
     current_window,
     end_open_run,
@@ -72,6 +75,8 @@ from cairn.server.repair_auth import (
     verify_request,
 )
 from cairn.server.repair_models import (
+    CEILING_FIELDS,
+    MAX_SECONDS,
     RepairSettingsView,
     ReviewRequest,
     ReviewResponse,
@@ -94,6 +99,8 @@ from cairn.server.services import (
 
 # The same logger as cairn.server.repair: every server repair line but the token lines goes through it.
 LOG = logging.getLogger("cairn.server.repair")
+# Where FastAPI's 422 places the register's ceiling and seal margin (repair_models.CEILING_FIELDS).
+CEILING_LOCS = frozenset(("body", name) for name in CEILING_FIELDS)
 
 
 def _json_safe(value: Any) -> Any:
@@ -111,6 +118,16 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _echoed(error: dict[str, Any]) -> dict[str, Any]:
+    """`error` as the 422 echoes it: without its input when that is an array or an object in the register's ceiling or
+    seal margin, which the model refuses before walking it; json.loads reads one nested far past Python's recursion
+    limit, which _json_safe and the answer's encoding would reach (spec 7.1, 12.3). Every other error as it is.
+    """
+    if tuple(error.get("loc", ())) in CEILING_LOCS and isinstance(error.get("input"), list | dict):
+        return {key: value for key, value in error.items() if key != "input"}
+    return error
+
+
 class RepairRoute(APIRoute):
     """The repair routes' class. Only the repair routes use it: the app gets no exception handler or middleware, and no
     existing endpoint changes.
@@ -125,7 +142,9 @@ class RepairRoute(APIRoute):
     json.loads accepts them and the models refuse them (allow_inf_nan=False; pydantic refuses a lone surrogate in a
     field with any rule), but FastAPI's 422 echoes each refused value as its `input`, and Starlette's JSONResponse can
     write neither a non-finite number nor a lone surrogate, so the 422 would become a 500. Here such a number is echoed
-    as its JSON literal, a string, and a lone surrogate as U+FFFD; every other part of the 422 is FastAPI's.
+    as its JSON literal, a string, and a lone surrogate as U+FFFD; an array or an object in the register's ceiling or
+    seal margin, which can be nested past Python's recursion limit, is not echoed (_echoed); every other part of the
+    422 is FastAPI's.
     """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -143,7 +162,7 @@ class RepairRoute(APIRoute):
             try:
                 return await handler(request)
             except RequestValidationError as error:
-                errors = [_json_safe(item) for item in error.errors()]
+                errors = [_json_safe(_echoed(item)) for item in error.errors()]
                 raise RequestValidationError(errors, body=error.body) from error
 
         return route_handler
@@ -154,8 +173,18 @@ router = APIRouter(tags=["repair"], route_class=RepairRoute)
 # The scheduler's bootstrap intent (dispatcher/scheduler/loop.py, _is_bootstrap_intent): its run is not an explore.
 BOOTSTRAP_INTENT_DESCRIPTION = "bootstrap"
 BOOTSTRAP_INTENT_CREATOR = "dispatcher.bootstrap"
-# What a register of a known run_id must repeat: a second register can never change them, the budget included.
-IMMUTABLE_RUN_FIELDS = ("project_id", "intent_id", "worker", "cli_type", "execution", "budget_seconds")
+# What a register of a known run_id must repeat: a second register can never change them, the budget, the ceiling and
+# the seal margin included (set once, spec 7.1).
+IMMUTABLE_RUN_FIELDS = (
+    "project_id",
+    "intent_id",
+    "worker",
+    "cli_type",
+    "execution",
+    "budget_seconds",
+    "ceiling_seconds",
+    "seal_margin_seconds",
+)
 MAX_CURSOR_CHARS = 256
 
 
@@ -189,6 +218,9 @@ def put_run(run_id: str, body: RunRegisterRequest, response: Response) -> dict[s
         raise repair_error(
             422, "bad_run_id", "run_id must be 8 to 64 of A-Z a-z 0-9 _ . -, starting with a letter or digit"
         )
+    ceiling_refusal = _ceiling_refusal(body)
+    if ceiling_refusal is not None:
+        raise ceiling_refusal
     with immediate_transaction() as conn:
         now = server_now()
         agent_seen = agent_last_seen()
@@ -222,6 +254,29 @@ def put_run(run_id: str, body: RunRegisterRequest, response: Response) -> dict[s
         raise _run_not_found()
     response.status_code = 201 if created else 200
     return {"created": created, "run": view}
+
+
+def _ceiling_refusal(body: RunRegisterRequest) -> RepairError | None:
+    """The coded 422 bad_ceiling for a register that breaks the rules of its ceiling and seal margin (spec 7.1), or
+    None: both null, as Phase 2's register, or a ceiling from the budget to 604800 s with a seal margin of 10 to 300 s.
+    A pure check of the body, made before anything is read or written, as for every register of the run.
+    """
+    ceiling, margin = body.ceiling_seconds, body.seal_margin_seconds
+    if ceiling is None and margin is None:
+        return None
+    if ceiling is None:
+        return repair_error(422, "bad_ceiling", "seal_margin_seconds is given only with ceiling_seconds")
+    if margin is None:
+        return repair_error(422, "bad_ceiling", "ceiling_seconds is given only with seal_margin_seconds")
+    if not body.budget_seconds <= ceiling <= MAX_SECONDS:
+        return repair_error(422, "bad_ceiling", f"ceiling_seconds must be from budget_seconds to {MAX_SECONDS}")
+    if not MIN_SEAL_MARGIN_SECONDS <= margin <= MAX_SEAL_MARGIN_SECONDS:
+        return repair_error(
+            422,
+            "bad_ceiling",
+            f"seal_margin_seconds must be from {MIN_SEAL_MARGIN_SECONDS} to {MAX_SEAL_MARGIN_SECONDS}",
+        )
+    return None
 
 
 def _fill_known_run(

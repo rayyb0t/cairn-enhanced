@@ -72,6 +72,10 @@ RUN_VIEW_KEYS = {
     "last_alive_at",
     "outcome",
     "fact_id",
+    "ceiling_seconds",
+    "seal_margin_seconds",
+    "applied_version",
+    "slice_seconds",
 }
 WINDOW_KEYS = {
     "number",

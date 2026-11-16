@@ -111,8 +111,8 @@ CREATE TABLE IF NOT EXISTS repair_runs (
     deadline_at TEXT NOT NULL,                  -- started_at + budget_seconds; never moves in Phase 2
     version INTEGER NOT NULL DEFAULT 1,         -- always 1 in Phase 2
     slices_used INTEGER NOT NULL DEFAULT 0,     -- always 0 in Phase 2
-    state TEXT NOT NULL DEFAULT 'running',      -- running | ended (Phase 3/4 add sealed, detached, stop_requested)
-    reviewable INTEGER NOT NULL DEFAULT 1,      -- 0 if the window is under 350 s or the CLI has no transcript
+    state TEXT NOT NULL DEFAULT 'running',      -- running | sealed | ended (Phase 4 adds detached, stop_requested)
+    reviewable INTEGER NOT NULL DEFAULT 1,      -- 0 if the window is under 300 s + 5 x the seal margin or the CLI has no transcript
     settled_window INTEGER NOT NULL DEFAULT 0,  -- highest window whose review question is settled
     registered_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -122,6 +122,10 @@ CREATE TABLE IF NOT EXISTS repair_runs (
     outcome TEXT,                               -- return value of run_explore_task, from the second /end
     outcome_json TEXT,                          -- {"timed_out", "cancelled", "returncode"} from the first /end
     fact_id TEXT,                               -- the fact the intent produced, once known
+    ceiling_seconds INTEGER,                    -- the outer timeout the run was launched with; NULL: forward path, never extended
+    seal_margin_seconds INTEGER,                -- the run's cut-off before its deadline; NULL: 10, Phase 2's margin
+    applied_version INTEGER NOT NULL DEFAULT 1, -- the highest version the dispatcher has written to the run's deadline file
+    slice_seconds INTEGER,                      -- the server's slice when the run registered; NULL: the current setting
     FOREIGN KEY (intent_id, project_id) REFERENCES intents(id, project_id) ON DELETE CASCADE
 );
 
@@ -155,6 +159,7 @@ def configure(path: Path) -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
         _ensure_project_columns(conn)
+        _ensure_repair_run_columns(conn)
 
 
 def _ensure_project_columns(conn: sqlite3.Connection) -> None:
@@ -168,6 +173,26 @@ def _ensure_project_columns(conn: sqlite3.Connection) -> None:
     if "repair_enabled" not in columns:
         # Every existing project starts with its Repair switch off.
         conn.execute("ALTER TABLE projects ADD COLUMN repair_enabled INTEGER NOT NULL DEFAULT 0")
+
+
+# The columns Phase 3 appends to repair_runs, in their order, each with its declaration in SCHEMA.
+REPAIR_RUN_COLUMNS = (
+    ("ceiling_seconds", "INTEGER"),
+    ("seal_margin_seconds", "INTEGER"),
+    ("applied_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("slice_seconds", "INTEGER"),
+)
+
+
+def _ensure_repair_run_columns(conn: sqlite3.Connection) -> None:
+    """Add each missing Phase 3 column to an existing repair_runs table: CREATE TABLE IF NOT EXISTS never adds a column.
+    ALTER TABLE appends after the last column, fact_id, so a migrated table has a fresh one's column order, and the
+    existing rows read the defaults: NULL, and applied_version 1.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(repair_runs)")}
+    for name, declaration in REPAIR_RUN_COLUMNS:
+        if name not in columns:
+            conn.execute(f"ALTER TABLE repair_runs ADD COLUMN {name} {declaration}")
 
 
 @contextmanager

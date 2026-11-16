@@ -281,6 +281,10 @@ RUNS_COLUMNS = [
     ("outcome", "TEXT", 0, None, 0),
     ("outcome_json", "TEXT", 0, None, 0),
     ("fact_id", "TEXT", 0, None, 0),
+    ("ceiling_seconds", "INTEGER", 0, None, 0),
+    ("seal_margin_seconds", "INTEGER", 0, None, 0),
+    ("applied_version", "INTEGER", 1, "1", 0),
+    ("slice_seconds", "INTEGER", 0, None, 0),
 ]
 REVIEWS_COLUMNS = [
     ("run_id", "TEXT", 1, None, 1),
@@ -1889,6 +1893,10 @@ def test_window_times_and_the_run_view_follow_the_server_clock(server: TestClien
         "last_alive_at": None,
         "outcome": None,
         "fact_id": None,
+        "ceiling_seconds": None,
+        "seal_margin_seconds": None,
+        "applied_version": 1,
+        "slice_seconds": 900,
     }
     assert RunView.model_validate(run).model_dump(by_alias=True) == run
     # started_seconds_ago moves the start; the window is floored: 75% of 1001 s is 750.75 s, 80% is 800.8 s.

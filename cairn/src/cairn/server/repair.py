@@ -55,6 +55,15 @@ REVIEW_ACCEPT_MARGIN_SECONDS = 10
 # A 60 s model call plus the accept margin must fit in the window's last 20%.
 MIN_REVIEWABLE_WINDOW_SECONDS = 350
 DIGEST_TIME_MARGIN_SECONDS = 5
+# The same rule for any seal margin (spec 6.1): a window is reviewable when it lasts at least the floor plus five times
+# the run's margin, so that a 60 s model call and the cut-off fit in its last 20%: Phase 2's 350 s (reported above) for
+# its margin of 10 s. The floor is read where it is used, so that a test can lower it (spec 17, the cross tests).
+REVIEWABLE_FLOOR_SECONDS = 300
+REVIEWABLE_MARGIN_FACTOR = 5
+# The seal margin a register may give (spec 7.1): the run's cut-off before its deadline. A run registered without one
+# has Phase 2's, REVIEW_ACCEPT_MARGIN_SECONDS.
+MIN_SEAL_MARGIN_SECONDS = 10
+MAX_SEAL_MARGIN_SECONDS = 300
 # The CLI types whose runs have a session transcript to review (mock has none).
 REVIEWABLE_CLI_TYPES: frozenset[str] = frozenset({"claudecode", "codex", "pi"})
 # The default slice (O9), what one extension adds while CAIRN_REPAIR_SLICE_SECONDS is unset. The slice in force is
@@ -321,7 +330,7 @@ def immediate_transaction() -> Iterator[sqlite3.Connection]:
 
 @dataclass(frozen=True)
 class Window:
-    """One review window of a run. Phase 2 has one per run: the whole budget, number 1."""
+    """One review window of a run: number 1 is the budget, number n > 1 the slice that the (n-1)th extension added."""
 
     number: int
     start: datetime
@@ -333,25 +342,63 @@ class Window:
     reviewable: bool
 
 
-def is_reviewable(budget_seconds: int, cli_type: str) -> bool:
-    """Whether a run is ever reviewed: a window of at least 350 s, of a CLI with a session transcript."""
-    return budget_seconds >= MIN_REVIEWABLE_WINDOW_SECONDS and cli_type in REVIEWABLE_CLI_TYPES
+def reviewable_window(seconds: int, seal_margin_seconds: int) -> bool:
+    """Whether a window of `seconds` is long enough to review with this seal margin: at least the floor plus five times
+    the margin, Phase 2's 350 s for its margin of 10 s.
+    """
+    return seconds >= REVIEWABLE_FLOOR_SECONDS + REVIEWABLE_MARGIN_FACTOR * seal_margin_seconds
+
+
+def seal_margin(run: RowLike) -> int:
+    """The run's cut-off before its deadline: its seal margin, or Phase 2's 10 s for a run registered without one."""
+    margin = run["seal_margin_seconds"]
+    return REVIEW_ACCEPT_MARGIN_SECONDS if margin is None else int(margin)
+
+
+def run_slice_seconds(run: RowLike) -> int:
+    """What an extension adds to the run: the slice when it registered, or the current setting for a row without one
+    (one registered before Phase 3).
+    """
+    stored = run["slice_seconds"]
+    return repair_settings.current().slice_seconds if stored is None else int(stored)
+
+
+def is_reviewable(budget_seconds: int, cli_type: str, seal_margin_seconds: int | None = None) -> bool:
+    """Whether a run is ever reviewed, decided at register: a CLI with a session transcript, and a first window long
+    enough for the registered seal margin (reviewable_window); a run registered without one keeps Phase 2's 350 s.
+    """
+    margin = REVIEW_ACCEPT_MARGIN_SECONDS if seal_margin_seconds is None else seal_margin_seconds
+    return reviewable_window(budget_seconds, margin) and cli_type in REVIEWABLE_CLI_TYPES
 
 
 def current_window(run: RowLike) -> Window:
-    """The run's current window: [started_at, deadline_at] in Phase 2, whose deadline never moves."""
-    start = _required_time(run["started_at"])
+    """The run's current window, number slices_used + 1 (spec 6.1).
+
+    Window 1 is [started_at, deadline_at] while the deadline has not moved, as in Phase 2. After an extension, window n
+    is the last slice, [deadline_at - slice, deadline_at], with the run's slice (run_slice_seconds), and is never
+    reviewable: with one extension per run, no action could apply after it. A window opens and closes at 75% and 80%
+    of it, and its cut-off, accept_until, is its end minus the run's seal margin.
+    """
     end = _required_time(run["deadline_at"])
-    seconds = int(run["budget_seconds"])
+    margin = seal_margin(run)
+    number = int(run["slices_used"]) + 1
+    if number == 1:
+        start = _required_time(run["started_at"])
+        seconds = int(run["budget_seconds"])
+        reviewable = bool(run["reviewable"]) and reviewable_window(seconds, margin)
+    else:
+        seconds = run_slice_seconds(run)
+        start = end - timedelta(seconds=seconds)
+        reviewable = False
     return Window(
-        number=1,
+        number=number,
         start=start,
         end=end,
         seconds=seconds,
         opens=start + timedelta(seconds=math.floor(seconds * REVIEW_OPEN_FRACTION)),
         closes=start + timedelta(seconds=math.floor(seconds * REVIEW_CLOSE_FRACTION)),
-        accept_until=end - timedelta(seconds=REVIEW_ACCEPT_MARGIN_SECONDS),
-        reviewable=bool(run["reviewable"]) and seconds >= MIN_REVIEWABLE_WINDOW_SECONDS,
+        accept_until=end - timedelta(seconds=margin),
+        reviewable=reviewable,
     )
 
 
@@ -497,20 +544,24 @@ def _project_of(row: RowLike) -> dict[str, Any]:
 
 
 def insert_run(conn: sqlite3.Connection, run_id: str, body: RunRegisterRequest, now: datetime) -> None:
-    """The row of a new run. The caller has made the checks of a new register (its project, intent and claim).
+    """The row of a new run. The caller has made the checks of a new register (its project, intent and claim, and the
+    rules of its ceiling and seal margin).
 
-    started_at is the receive time minus started_seconds_ago, rounded; the deadline never moves in Phase 2. A run
-    that is never reviewed is settled at once, so it is never flagged.
+    started_at is the receive time minus started_seconds_ago, rounded, and the deadline is the budget after it. The
+    run's ceiling and seal margin are stored as given (NULL on the forward path), applied_version starts at 1, and
+    slice_seconds is the slice configured now, which an extension of this run adds whatever the setting later is. A
+    run that is never reviewed is settled at once, so it is never flagged.
     """
     started = now - timedelta(seconds=round(body.started_seconds_ago))
     deadline = started + timedelta(seconds=body.budget_seconds)
-    reviewable = is_reviewable(body.budget_seconds, body.cli_type)
+    reviewable = is_reviewable(body.budget_seconds, body.cli_type, body.seal_margin_seconds)
     registered_at = format_time(now)
     conn.execute(
         "INSERT INTO repair_runs (run_id, project_id, intent_id, worker, cli_type, execution, session_id,"
         " locator_json, budget_seconds, started_at, deadline_at, version, slices_used, state, reviewable,"
-        " settled_window, registered_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'running', ?, ?, ?, ?)",
+        " settled_window, registered_at, updated_at, ceiling_seconds, seal_margin_seconds, applied_version,"
+        " slice_seconds)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'running', ?, ?, ?, ?, ?, ?, 1, ?)",
         (
             run_id,
             body.project_id,
@@ -527,6 +578,9 @@ def insert_run(conn: sqlite3.Connection, run_id: str, body: RunRegisterRequest, 
             0 if reviewable else 1,
             registered_at,
             registered_at,
+            body.ceiling_seconds,
+            body.seal_margin_seconds,
+            repair_settings.current().slice_seconds,
         ),
     )
 
@@ -1097,7 +1151,8 @@ def _view_state(run: RowLike, deadline: datetime, now: datetime) -> str:
 
 def run_view(conn: sqlite3.Connection, run: RowLike, now: datetime, *, full_reviews: bool = False) -> dict[str, Any]:
     """The RunView of a run read with find_run. Times are the server's clock; elapsed and remaining are null once
-    the run has ended. full_reviews gives the stored reviews (GET /repair/runs/{run_id}) instead of summaries.
+    the run has ended. full_reviews gives the stored reviews (GET /repair/runs/{run_id}) instead of summaries. The
+    window is the current one; the ceiling, seal margin, applied version and slice are the row's, NULL as stored.
     """
     window = current_window(run)
     started = _required_time(run["started_at"])
@@ -1148,4 +1203,8 @@ def run_view(conn: sqlite3.Connection, run: RowLike, now: datetime, *, full_revi
         "last_alive_at": run["last_alive_at"],
         "outcome": run["outcome"],
         "fact_id": run["fact_id"],
+        "ceiling_seconds": run["ceiling_seconds"],
+        "seal_margin_seconds": run["seal_margin_seconds"],
+        "applied_version": run["applied_version"],
+        "slice_seconds": run["slice_seconds"],
     }
