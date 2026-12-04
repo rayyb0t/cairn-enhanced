@@ -89,7 +89,7 @@ from cairn.dispatcher.workers.registry import get_driver
 REPOSITORY = Path(__file__).resolve().parents[2]
 CAIRN_SRC = REPOSITORY / "cairn" / "src"
 TESTS = Path(__file__).resolve().parent
-BASE_REV = "b4f5823"  # <rev> (spec 17): the code Phase 3 is built on; P3D17 diffs the dispatcher against it
+BASE_REV = "228490e"  # <rev> (spec 17): the code Phase 3 is built on; P3D17 diffs the dispatcher against it
 
 APPLY = settings.APPLY_VARIABLE
 CAP = settings.MAX_SLICE_VARIABLE

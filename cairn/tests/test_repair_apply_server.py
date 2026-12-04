@@ -374,7 +374,7 @@ def window_of(start: int, seconds: int, margin: int, *, number: int, reviewable:
 # --------------------------------------------------------------------------- P3S1: the migration and the rollback
 
 # The commit Phase 3 is built on (spec 17, "Tests that run the Phase 2 code"): its cairn/ is d536383's.
-BASE_REV = "7cdff8b"
+BASE_REV = "228490e"
 REPO = Path(__file__).resolve().parents[2]
 
 # The SCHEMA text of cairn/src/cairn/server/db.py at d536383, copied literally. Never derive it from db.SCHEMA.
