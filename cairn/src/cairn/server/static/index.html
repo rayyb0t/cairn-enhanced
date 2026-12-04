@@ -425,7 +425,7 @@
         x-text="project.project.status"></span>
       <template x-if="project.project.repair_enabled && !replay.active">
         <span class="px-1.5 py-0.5 rounded-full border border-slate-200 bg-white text-[9px] font-semibold uppercase tracking-[0.12em] text-slate-500 shrink-0"
-          title="Repair is on in shadow mode: the repair agent records a decision for each long explore and nothing is applied. The Repair button turns it off.">Repair · shadow</span>
+          :title="repairChipTitle()" x-text="repairChipLabel()"></span>
       </template>
     </div>
     <div class="flex-1"></div>
@@ -720,6 +720,9 @@
                           <template x-for="(line, index) in issueLines(issue, false, false)" :key="index">
                             <p class="text-slate-600 break-words" x-text="line"></p>
                           </template>
+                          <template x-if="repairCanShowDetails(issue)">
+                            <button type="button" @click="repairShowDetails()" class="text-[11px] font-medium text-brand-500 hover:text-brand-600">Show details</button>
+                          </template>
                           <template x-if="issue.run_id"><p class="text-slate-400 font-mono" x-text="`run ${String(issue.run_id).slice(0, 12)}`"></p></template>
                           <p class="text-slate-400" x-text="formatTime(issue.created_at)"></p>
                         </div>
@@ -760,6 +763,9 @@
                         <p class="font-semibold text-amber-700" x-text="issueTitle(issue)"></p>
                         <template x-for="(line, index) in issueLines(issue, false, selectedIntentRecord().to == null)" :key="index">
                           <p class="text-slate-600 break-words" x-text="line"></p>
+                        </template>
+                        <template x-if="repairCanShowDetails(issue)">
+                          <button type="button" @click="repairShowDetails()" class="text-[11px] font-medium text-brand-500 hover:text-brand-600">Show details</button>
                         </template>
                         <template x-if="issue.run_id"><p class="text-slate-400 font-mono" x-text="`run ${String(issue.run_id).slice(0, 12)}`"></p></template>
                         <p class="text-slate-400" x-text="formatTime(issue.created_at)"></p>
@@ -872,10 +878,10 @@
         <input type="checkbox" x-model="newProject.bootstrap" class="h-4 w-4 rounded border-slate-300 text-brand-500 focus:ring-brand-200">
         <span>Run bootstrap attempt</span>
       </label>
-      <label class="flex items-center gap-2 px-1 text-sm text-slate-600" title="Repair in shadow mode: each review sends a digest of the run to the reviewer set in dispatch.yaml.">
+      <label class="flex items-center gap-2 px-1 text-sm text-slate-600" :title="repairHintLabelTitle()">
         <input type="checkbox" x-model="newProject.repair" class="h-4 w-4 rounded border-slate-300 text-brand-500 focus:ring-brand-200">
         <span>Repair long explores</span>
-        <span class="text-[11px] text-slate-400">shadow: decisions are recorded, not applied</span>
+        <span class="text-[11px] text-slate-400" x-text="repairHintText()"></span>
       </label>
 
       <div>
@@ -1028,6 +1034,28 @@
   </div>
 </div>
 
+<!-- Owner code (Repair, Phase 3): the switch, the create with Repair and the review details need it when one is
+     configured (spec 4.4, 11.3). The code is held in memory only; it is never saved to storage, a cookie or a URL. -->
+<div x-show="showOwnerCodeModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center overlay" @click.self="cancelOwnerCode()">
+  <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 border border-slate-200/60" @click.stop>
+    <h3 class="text-base font-semibold text-slate-700 mb-1">Owner code</h3>
+    <p class="text-xs text-slate-500 mb-4" x-text="repairModeLine()"></p>
+    <div class="space-y-3">
+      <input type="password" autocomplete="off" x-ref="ownerCodeInput" x-model="ownerCodeInput"
+        @keydown.enter.prevent="submitOwnerCode()" @keydown.escape.prevent="cancelOwnerCode()"
+        placeholder="Owner code"
+        class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-brand-100 focus:border-brand-400 transition placeholder:text-slate-300">
+      <p class="text-[11px] text-slate-400">The code is kept only until this page is reloaded, in this browser tab; it is never saved.</p>
+      <p class="text-[11px] text-slate-400">Do not let the browser save it: a saved code sits in your browser profile, which a local worker running as you can read. Keep it in a password manager that your processes cannot read without its master password.</p>
+    </div>
+    <div class="flex justify-end gap-2 mt-5">
+      <button @click="cancelOwnerCode()" class="px-4 py-2 text-sm text-slate-500 hover:bg-slate-50 rounded-xl transition">Cancel</button>
+      <button @click="submitOwnerCode()" :disabled="!ownerCodeInput"
+        class="px-5 py-2 text-sm bg-brand-500 text-white rounded-xl font-medium hover:bg-brand-600 transition disabled:opacity-30 shadow-sm shadow-brand-200">Confirm</button>
+    </div>
+  </div>
+</div>
+
 <!-- Local Preferences -->
 <div x-show="showLocalPrefs" x-cloak class="fixed inset-0 z-50 flex items-center justify-center overlay" @click.self="showLocalPrefs = false">
   <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 border border-slate-200/60" @click.stop>
@@ -1142,6 +1170,9 @@
 </div>
 
 <script>
+// A cancelled owner-code modal returns this marker (spec 11.3): never null and never an error, so the switch and the
+// create can return before any of Phase 2's code runs.
+const REPAIR_OWNER_CANCELLED = Symbol('repair-owner-cancelled');
 function cairnApp() {
   return {
     view: 'list',
@@ -1207,6 +1238,18 @@ function cairnApp() {
     isStoppingAllProjects: false,
     repairArmedFor: null,
     repairArmTimer: null,
+    // Repair apply mode (Phase 3). The settings are fetched only for a switched-on project's page and when the
+    // owner-code modal opens (spec 11.1), and cached for 60 s. ownerCode lives only in memory: never localStorage, a
+    // cookie or a URL (spec 11.3), so a reload asks again. repairDetails holds the owner's review texts, keyed by
+    // issue id, fetched only with a code in memory when the open project's repair_review issue ids change (spec 11.2).
+    repairSettings: null,
+    repairSettingsAt: 0,
+    ownerCode: null,
+    ownerCodeInput: '',
+    showOwnerCodeModal: false,
+    ownerCodeResolve: null,
+    repairDetails: {},
+    repairIssueIdsKey: '',
 
     async init() {
       this._panelResizeMove = (e) => this.onPanelResize(e);
@@ -1247,6 +1290,23 @@ function cairnApp() {
         throw new Error(msg);
       }
       return data;
+    },
+
+    // A repair request beside api() (spec 11.1), which stays unchanged. Returns {status, data, jsonError} so the owner
+    // flow can tell 401, 429 and 503 apart and a body that is not JSON never breaks the page: the settings and details
+    // fetches count jsonError as no answer, and the switch and the create re-throw it exactly as api()'s r.json() does
+    // (spec 11.3, 12.3). The owner code goes only in X-Cairn-Owner-Code, and only while one is in memory; everything
+    // else is sent exactly as api() sends it.
+    async repairFetch(method, path, body, ownerCode) {
+      const opts = { method, headers: { 'Content-Type': 'application/json' } };
+      if (ownerCode) opts.headers['X-Cairn-Owner-Code'] = ownerCode;
+      if (body) opts.body = JSON.stringify(body);
+      const r = await fetch(path, opts);
+      if (r.status === 204) return { status: 204, data: null, jsonError: null };
+      let data = null;
+      let jsonError = null;
+      try { data = await r.json(); } catch (e) { jsonError = e; }
+      return { status: r.status, data, jsonError };
     },
 
     async fetchText(path) {
@@ -1660,7 +1720,10 @@ function cairnApp() {
     },
 
     async loadProject(id) {
-      try { this.project = await this.api('GET', `/projects/${id}`); } catch(e) { this.showToast(e.message, 'error'); }
+      try {
+        this.project = await this.api('GET', `/projects/${id}`);
+        this.repairRefreshDetails();
+      } catch(e) { this.showToast(e.message, 'error'); }
     },
 
     async toggleProjectStop() {
@@ -1728,9 +1791,209 @@ function cairnApp() {
     },
 
     repairButtonTitle() {
-      return this.project?.project?.repair_enabled
+      const on = this.project?.project?.repair_enabled;
+      if (this.repairApplyMode()) {
+        const n = this.repairSliceMinutes();
+        return on
+          ? `Repair is on: the repair agent reviews each long explore of this project, and a review that finds the run progressing can give it one more slice of ${n} min. Click twice to turn it off.`
+          : `Repair is off for this project. Click twice to turn it on: the repair agent then reviews each long explore, a review that finds the run progressing can give it one more slice of ${n} min, and each review sends a digest of the run to the reviewer set in dispatch.yaml.`;
+      }
+      return on
         ? 'Repair is on in shadow mode: the repair agent reviews each long explore of this project and nothing is applied. Click twice to turn it off.'
         : 'Repair is off for this project. Click twice to turn it on: the repair agent then reviews each long explore in shadow mode, nothing is applied, and each review sends a digest of the run to the reviewer set in dispatch.yaml.';
+    },
+
+    // Repair apply mode helpers (spec 11). repairSettings is null until the first fetch; the page then shows Phase 2's
+    // shadow texts, so a never-switched-on project and a shadow-mode page are unchanged from Phase 2 (spec 2.1, I1).
+    repairApplyMode() {
+      return !!(this.repairSettings && this.repairSettings.shadow === false);
+    },
+
+    repairSliceMinutes() {
+      const seconds = Number(this.repairSettings?.slice_seconds);
+      return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds / 60) : 0;
+    },
+
+    repairChipLabel() {
+      return this.repairApplyMode() ? 'Repair · on' : 'Repair · shadow';
+    },
+
+    repairChipTitle() {
+      if (this.repairApplyMode()) {
+        return `Repair is on: the repair agent reviews each long explore, and a review that finds the run progressing can give it one more slice of ${this.repairSliceMinutes()} min. The Repair button turns it off.`;
+      }
+      return 'Repair is on in shadow mode: the repair agent records a decision for each long explore and nothing is applied. The Repair button turns it off.';
+    },
+
+    repairHintText() {
+      if (this.repairApplyMode()) {
+        return `apply mode: a review that finds a run progressing can give it one more slice of ${this.repairSliceMinutes()} min`;
+      }
+      return 'shadow: decisions are recorded, not applied';
+    },
+
+    repairHintLabelTitle() {
+      if (this.repairApplyMode()) {
+        return `Repair in apply mode: each review sends a digest of the run to the reviewer set in dispatch.yaml, and a review that finds the run progressing can give it one more slice of ${this.repairSliceMinutes()} min.`;
+      }
+      return 'Repair in shadow mode: each review sends a digest of the run to the reviewer set in dispatch.yaml.';
+    },
+
+    repairModeLine() {
+      if (this.repairApplyMode()) {
+        return `Apply mode: a review that finds a run progressing can give it one more slice of ${this.repairSliceMinutes()} min.`;
+      }
+      return 'Shadow mode: decisions are recorded, not applied.';
+    },
+
+    // HH:MM, the wall-clock form the apply-status, time-left and overrun lines use (spec 11.2); formatTime keeps HH:MM:SS.
+    repairClock(ts) {
+      if (!ts) return '';
+      return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    },
+
+    // GET /repair/settings, cached for 60 s, fetched only for a switched-on project's page and when the owner-code
+    // modal opens (spec 11.1). A non-200 or non-JSON answer counts as no answer and leaves the cache as it is.
+    async ensureRepairSettings() {
+      const now = Date.now();
+      if (this.repairSettings && now - this.repairSettingsAt < 60000) return this.repairSettings;
+      const { status, data, jsonError } = await this.repairFetch('GET', '/repair/settings');
+      if (status === 200 && !jsonError && data && typeof data === 'object') {
+        this.repairSettings = data;
+        this.repairSettingsAt = now;
+      }
+      return this.repairSettings;
+    },
+
+    // Open the owner-code modal and resolve with the typed code, or null on cancel. The settings are fetched first so
+    // the modal states the mode it read (spec 11.3).
+    async askOwnerCode() {
+      await this.ensureRepairSettings();
+      return new Promise(resolve => {
+        this.ownerCodeResolve = resolve;
+        this.ownerCodeInput = '';
+        this.showOwnerCodeModal = true;
+        this.$nextTick(() => { if (this.$refs.ownerCodeInput) this.$refs.ownerCodeInput.focus(); });
+      });
+    },
+
+    submitOwnerCode() {
+      if (!this.ownerCodeInput) return;
+      const code = this.ownerCodeInput;
+      this.showOwnerCodeModal = false;
+      this.ownerCodeInput = '';
+      const resolve = this.ownerCodeResolve;
+      this.ownerCodeResolve = null;
+      if (resolve) resolve(code);
+    },
+
+    cancelOwnerCode() {
+      if (!this.showOwnerCodeModal) return;
+      this.showOwnerCodeModal = false;
+      this.ownerCodeInput = '';
+      const resolve = this.ownerCodeResolve;
+      this.ownerCodeResolve = null;
+      if (resolve) resolve(null);
+    },
+
+    // Send a repair request that may need the owner code (the switch, the create, the details). The first send carries
+    // the code only if one is in memory; on a 401 for the code the modal opens and the request is sent once more with
+    // it, a wrong code clearing the one held and asking again (spec 11.3). Returns repairFetch's {status,data,jsonError}
+    // for every other answer, or REPAIR_OWNER_CANCELLED if the modal was cancelled.
+    async repairOwnerRequest(method, path, body) {
+      for (;;) {
+        const res = await this.repairFetch(method, path, body, this.ownerCode);
+        const detail = res.data && typeof res.data === 'object' ? res.data.detail : undefined;
+        if (res.status === 401 && !res.jsonError && (detail === 'Owner code required' || detail === 'Owner code not accepted')) {
+          if (detail === 'Owner code not accepted') this.ownerCode = null;
+          const code = await this.askOwnerCode();
+          if (code == null) return REPAIR_OWNER_CANCELLED;
+          this.ownerCode = code;
+          continue;
+        }
+        return res;
+      }
+    },
+
+    // Handle a repairOwnerRequest result exactly as api() handles a response (spec 11.3): 204 gives null, a body that
+    // is not JSON throws as r.json() does, any other non-2xx throws api()'s Error, and a 2xx returns the parsed body.
+    repairResult(res) {
+      if (res.status === 204) return null;
+      if (res.jsonError) throw res.jsonError;
+      const data = res.data;
+      if (res.status < 200 || res.status >= 300) {
+        let msg = `HTTP ${res.status}`;
+        if (data && typeof data.detail === 'string') msg = data.detail;
+        else if (data && Array.isArray(data.detail)) msg = data.detail.map(e => e.msg).join('; ');
+        throw new Error(msg);
+      }
+      return data;
+    },
+
+    // The owner's review details (spec 7.9), stored by issue id; only with a code in memory and owner_code ready.
+    repairStoreDetails(res) {
+      if (!res || res.status !== 200 || res.jsonError || !res.data || !Array.isArray(res.data.reviews)) return;
+      const map = {};
+      for (const review of res.data.reviews) map[review.issue_id] = review;
+      this.repairDetails = map;
+    },
+
+    async repairFetchDetails() {
+      if (!this.ownerCode || !this.selectedProjectId) return;
+      if (!(this.repairSettings && this.repairSettings.owner_code === 'ready')) return;
+      this.repairStoreDetails(await this.repairFetch('GET', `/projects/${this.selectedProjectId}/repair/reviews`, null, this.ownerCode));
+    },
+
+    // The "Show details" button: ask for the code first, then fetch the details once, with the code (spec 11.3: the
+    // details fetch is sent only with a code in memory, so no request goes out before the code is entered).
+    async repairShowDetails() {
+      if (!this.selectedProjectId) return;
+      const code = await this.askOwnerCode();
+      if (code == null) return;  // cancelled: nothing shown, nothing sent
+      this.ownerCode = code;
+      await this.repairFetchDetails();
+    },
+
+    // Fetch the details when the open project's sorted repair_review issue ids change, never on every 5 s poll
+    // (spec 11.3). Called from loadProject.
+    repairRefreshDetails() {
+      if (!this.project) { this.repairIssueIdsKey = ''; return; }
+      const ids = [];
+      for (const intent of this.project.intents || []) {
+        for (const issue of intent.issues || []) {
+          if (issue.kind === 'repair_review') ids.push(issue.id);
+        }
+      }
+      ids.sort((a, b) => a - b);
+      const key = ids.join(',');
+      if (key === this.repairIssueIdsKey) return;
+      this.repairIssueIdsKey = key;
+      if (ids.length) this.repairFetchDetails();
+    },
+
+    // The owner-only texts of a repair_review issue (spec 7.9), merged in by issue id only with a code in memory; the
+    // raw detail otherwise, whose owner-only keys the server left out (texts_hidden).
+    repairEffectiveDetail(issue) {
+      const detail = (issue && issue.detail) || {};
+      if (!this.ownerCode || issue.kind !== 'repair_review') return detail;
+      const extra = this.repairDetails[issue.id];
+      if (!extra) return detail;
+      const merged = { ...detail };
+      for (const key of ['reason', 'evidence', 'next_step', 'display_truncated', 'fallback', 'model']) {
+        if (key in extra) merged[key] = extra[key];
+      }
+      return merged;
+    },
+
+    // The "Show details" button shows on an agent review whose texts the owner code keeps out, and only with the
+    // settings saying owner_code: "ready" and no code in memory (spec 11.2).
+    repairCanShowDetails(issue) {
+      const detail = (issue && issue.detail) || {};
+      return !this.ownerCode
+        && !!(this.repairSettings && this.repairSettings.owner_code === 'ready')
+        && issue.kind === 'repair_review'
+        && detail.texts_hidden === true
+        && detail.decision !== 'not_reviewed';
     },
 
     repairButtonClick(event) {
@@ -1758,9 +2021,18 @@ function cairnApp() {
 
     async setProjectRepair(projectId, enabled) {
       try {
-        const updated = await this.api('PUT', `/projects/${projectId}/repair`, { enabled });
+        const res = await this.repairOwnerRequest('PUT', `/projects/${projectId}/repair`, { enabled });
+        if (res === REPAIR_OWNER_CANCELLED) return;  // spec 11.3: no toast, nothing more sent, the button left disarmed
+        // The switch may have brought the owner code into memory (the modal and resend, spec 11.3); refresh the open
+        // project's owner-only review details so its hidden reviews are not a dead-end (no "Show details", no hint and
+        // the raw texts_hidden detail) with the code now in memory (spec 11.2). Sent after the switch's own request so
+        // it never races it on the server's non-blocking owner-code check; a no-op without a code or a ready owner code.
+        this.repairFetchDetails();
+        const updated = this.repairResult(res);
         if (this.project?.project?.id === updated.id) this.project.project.repair_enabled = updated.repair_enabled;
-        this.showToast(updated.repair_enabled ? 'Repair turned on (shadow)' : 'Repair turned off');
+        this.showToast(updated.repair_enabled
+          ? (this.repairApplyMode() ? 'Repair turned on (apply mode)' : 'Repair turned on (shadow)')
+          : 'Repair turned off');
       } catch (e) { this.showToast(e.message, 'error'); }
     },
 
@@ -2216,6 +2488,8 @@ function cairnApp() {
       this.selectedFacts = [];
       this.selectedTimelineEntryId = null;
       await this.loadProject(id);
+      // The settings of a switched-on project's page (spec 11.1); never for a project never switched on (I1).
+      if (this.project?.project?.repair_enabled) this.ensureRepairSettings();
       this.view = 'graph';
       if (location.hash !== `#/projects/${id}`) location.hash = `/projects/${id}`;
       this.$nextTick(() => {
@@ -2614,6 +2888,7 @@ function cairnApp() {
         if (d.decision === 'not_reviewed') return 'Repair review: not reviewed';
         return 'Repair review';
       }
+      if (issue.kind === 'repair_overrun') return 'Repair: run outlived its deadline';
       return String(issue.kind || 'issue').replace(/_/g, ' ');
     },
 
@@ -2629,11 +2904,15 @@ function cairnApp() {
         if (detail.error) lines.push(`Strict parse error: ${detail.error}`);
         return lines;
       }
-      if (issue.kind === 'repair_review') return this.repairReviewLines(detail, compact, intentOpen);
+      if (issue.kind === 'repair_review') return this.repairReviewLines(this.repairEffectiveDetail(issue), compact, intentOpen);
+      if (issue.kind === 'repair_overrun') {
+        return [`The run did not end at its deadline (${this.repairClock(detail.deadline_at)}). The dispatcher stopped waiting and ran today's timeout steps. Its wrapper or deadline file may have been changed.`];
+      }
       return Object.entries(detail).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
     },
 
-    // The lines of a repair_review issue (shadow mode), in a fixed order, each only when its field is present.
+    // The lines of a repair_review issue, in a fixed order, each only when its field is present. In apply mode the
+    // apply-status and time-left lines are added, keyed on mode (spec 11.2); shadow mode is exactly Phase 2's.
     // compact: the hover tooltip (texts cut, at most 2 evidence items, no model). intentOpen: the issue is shown
     // on an open intent, where a review of an ended attempt is marked as an earlier attempt.
     repairReviewLines(d, compact = false, intentOpen = false) {
@@ -2645,10 +2924,17 @@ function cairnApp() {
         return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text;
       };
       const lines = [];
-      if (d.mode === 'shadow' || d.applied === false) lines.push('Shadow mode: recorded, not applied.');
+      // Only on mode === 'shadow': applied === false would mislabel a refused apply-mode extend, an apply-mode
+      // continue or a not-reviewed record (spec 11.2).
+      if (d.mode === 'shadow') lines.push('Shadow mode: recorded, not applied.');
       // A run ended by its own process exit is still the current attempt until its outcome is stamped.
       if (intentOpen && present(d.run_ended_at) && (present(d.outcome) || d.end_reason !== 'dispatcher')) {
         lines.push(`Earlier attempt: that run ended ${this.formatTime(d.run_ended_at)}.`);
+      }
+      // Apply mode only: the extension's status, and for a refusal its reason (spec 11.2).
+      if (d.mode === 'apply' && present(d.apply_status)) {
+        const applyLine = this.repairApplyStatusLine(d);
+        if (applyLine) lines.push(applyLine);
       }
       if (d.decision === 'not_reviewed' && d.why === 'agent_not_seen') lines.push('The repair agent was not running during the review window.');
       if (d.decision === 'not_reviewed' && d.why === 'agent_seen') lines.push('The repair agent recorded no decision before the review window closed.');
@@ -2662,6 +2948,12 @@ function cairnApp() {
         };
         lines.push(`Automatic continue: ${fallbacks[d.fallback] || String(d.fallback)}.`);
       }
+      // With an owner code configured, an agent review's texts are kept out of the issue until the code is entered;
+      // only on such a review, never on a not-reviewed record or an unmarked issue (spec 11.2).
+      if (!this.ownerCode && this.repairSettings && this.repairSettings.owner_code === 'ready'
+          && d.texts_hidden === true && d.decision !== 'not_reviewed') {
+        lines.push('Reason and evidence are shown with the owner code.');
+      }
       if (typeof d.reason === 'string' && d.reason) lines.push(`Reason: ${cut(d.reason, 160)}`);
       const evidence = Array.isArray(d.evidence) ? d.evidence.filter(item => typeof item === 'string' && item) : [];
       for (const item of compact ? evidence.slice(0, 2) : evidence) lines.push(`• ${cut(item, 100)}`);
@@ -2672,8 +2964,35 @@ function cairnApp() {
         lines.push(`Time used: ${this.repairDuration(d.elapsed_seconds)} of ${this.repairDuration(d.window_seconds)}${windowNumber > 1 ? ` (window ${windowNumber})` : ''}`);
       }
       if (present(d.deadline_at)) lines.push(`Deadline: ${this.formatTime(d.deadline_at)}`);
+      // Apply mode only: the time left on a live run's deadline, from the browser's clock, refreshed by the 5 s poll
+      // (spec 11.2). Every Phase 2 issue has a deadline, so the mode condition keeps this off a shadow review.
+      if (d.mode === 'apply' && !present(d.run_ended_at) && present(d.deadline_at)) {
+        const ms = new Date(d.deadline_at).getTime() - Date.now();
+        if (ms > 0) lines.push(`Time left: about ${Math.max(1, Math.round(ms / 60000))} min`);
+        else lines.push('The run is at its deadline; today\'s timeout steps follow.');
+      }
       if (!compact && present(d.model)) lines.push(`Model: ${d.model}`);
       return lines;
+    },
+
+    // The apply-status line of an apply-mode review (spec 11.2); '' for an unknown status.
+    repairApplyStatusLine(d) {
+      if (d.apply_status === 'granted') return `Extension granted: the deadline moves to ${this.repairClock(d.deadline_at)}; waiting for the dispatcher.`;
+      if (d.apply_status === 'applied') return `Extension applied: the deadline moved from ${this.repairClock(d.previous_deadline_at)} to ${this.repairClock(d.deadline_at)}.`;
+      if (d.apply_status === 'not_delivered') return 'Extension granted but not delivered: the run ended at its earlier deadline.';
+      if (d.apply_status === 'refused') {
+        const reasons = {
+          limit_per_run: 'this run already had its extension',
+          limit_per_intent: 'this intent already had its extension in an earlier attempt',
+          limit_extended_runs: 'the most runs that may be extended at once already are',
+          limit_ceiling: "the run's time limit is reached",
+          not_on_wrapper_path: "this run cannot take a new deadline (it started before apply mode, the dispatcher was started without its opt-in or with a cap below the server's slice, or its worker image has no python3)",
+          reviewer_not_pinned: "the repair agent's reviewer is not pinned",
+          detach_not_enabled: 'detach is not enabled yet',
+        };
+        return `Extension not applied: ${reasons[d.refused_by] || String(d.refused_by)}`;
+      }
+      return '';
     },
 
     repairDuration(seconds) {
@@ -3559,7 +3878,9 @@ function cairnApp() {
         if (this.newProject.repair) body.repair_enabled = true;
         const hints = hintContents.map(h => ({ content: h.content.trim(), creator: actor }));
         if (hints.length > 0) body.hints = hints;
-        const data = await this.api('POST', '/projects', body);
+        const res = await this.repairOwnerRequest('POST', '/projects', body);
+        if (res === REPAIR_OWNER_CANCELLED) return;  // spec 11.3: dialog stays open with its contents, no toast
+        const data = this.repairResult(res);
         this.showNewProject = false;
         this.newProject = { title:'', origin:'', goal:'', bootstrap: true, repair: false, hints: [{ content:'' }] };
         await this.loadProjects();
