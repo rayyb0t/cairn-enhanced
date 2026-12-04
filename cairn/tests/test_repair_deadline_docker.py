@@ -1313,3 +1313,513 @@ def test_kill_writes_the_stop_line_first(
     assert helpers == []
     assert worker.root(["cat", f"/tmp/cairn-repair/{run.run_id}/deadline"])[1] == STOP_LINE
     worker.kill_tagged(tag)
+
+
+# --------------------------------------------------------------------------- P3X3, P3X4 rows 14-17, P3X5, P3X9 (step 10)
+# The cross-component tests of spec 17 that need a container: an extension end to end in a container (P3X3), the
+# failure matrix's container rows 14-17 (P3X4), two runs of one project in one container (P3X5), and the NET_RAW
+# capture that keeps the runbook's statement checked (P3X9). They reuse this file's Box/worker fixture and the apply
+# harness of test_repair_apply_cross.py (the real Phase 3 server under uvicorn, the stand-in agent and reviewer).
+
+from conftest import FakeLease, make_intent  # noqa: E402
+from repair_dispatcher_runs import RecordingClient, RunCapture, make_token_file, run_config  # noqa: E402
+from test_repair_apply_cross import (  # noqa: E402
+    DISPATCHER_TOKEN,
+    SHORT_SLICE,
+    LiveServer,
+    Reviewer,
+    StandInDriver,
+    _apply_status,
+    _project_detail,
+    live_server,
+    lower_the_floor,
+    pinned_extend,
+)
+from test_repair_deadline_dispatcher import APPLY_ANSWER, opt_in, take, wait_for  # noqa: E402
+
+from cairn.dispatcher.repair import deadline as repair_deadline  # noqa: E402
+from cairn.dispatcher.repair import transcripts as repair_transcripts  # noqa: E402
+from cairn.dispatcher.repair.deadline import DeadlineRun  # noqa: E402
+from cairn.dispatcher.repair.explore import run_explore_task_with_repair  # noqa: E402
+from cairn.dispatcher.runtime.cancellation import TaskCancellation  # noqa: E402
+from cairn.dispatcher.runtime.heartbeat import HeartbeatLease  # noqa: E402
+from cairn.dispatcher.tasks import explore as explore_task  # noqa: E402
+
+
+@pytest.fixture
+def repair_docker_api(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Point the repair module's own Docker client (the python3 check, the TERM helper) at the test daemon."""
+    docker_client().close()  # skipped without a daemon
+    monkeypatch.setattr(repair_deadline, "_docker_api", lambda: repair_transcripts.docker_api())
+    yield
+
+
+def _drive_container(
+    box: Box,
+    server: LiveServer,
+    project_id: str,
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    agent: list[str],
+    intent_id: str = "i001",
+    worker_name: str = "w1",
+    budget: int = 50,
+    reviewer_body: Any = pinned_extend,
+) -> tuple[str, Any, float, RecordingClient, Reviewer | None]:
+    """run_explore_task_with_repair in container mode against the real server, the wrapper running in `box` (spec
+    17 P3X3/P3X5)."""
+    opt_in(monkeypatch)
+    take(APPLY_ANSWER, slice_seconds=SHORT_SLICE)
+    config = run_config(
+        "codex",
+        server.url,
+        make_token_file(work, DISPATCHER_TOKEN),
+        work / "copies",
+        execution="container",
+        timeout=budget,
+    )
+    config.runtime.interval = 3
+    detail = _project_detail(project_id, intent_id, worker_name)
+    monkeypatch.setattr(explore_task, "get_driver", lambda *_a, **_k: StandInDriver(agent))
+    monkeypatch.setattr(HeartbeatLease, "for_intent", lambda *_a, **_k: FakeLease())
+    capture = RunCapture(monkeypatch)
+    client = RecordingClient(detail)
+    reviewer = Reviewer(server, capture, reviewer_body) if reviewer_body is not None else None
+    if reviewer is not None:
+        reviewer.start()
+    # The run registers as worker_name so the server's claim for this intent (create_project claims i00N under wN)
+    # matches; config.workers[0] is always w1, which would be refused (not_claimed) for any intent but i001.
+    worker_config = config.workers[0].model_copy(update={"name": worker_name})
+    began = time.monotonic()
+    outcome = run_explore_task_with_repair(
+        config,
+        client,
+        # BoxBackend pins ensure_running/container_name to this box, so the wrapper runs in the worker container
+        # that survivors()/root() inspect; box.manager (a real ContainerManager) would make a fresh project
+        # container, removed afterward, where the setsid child would be and the box would look empty (as P3D7 does).
+        BoxBackend(box),
+        detail,
+        "facts: []\n",
+        make_intent(intent_id),
+        worker_config,
+        TaskCancellation(),
+    )
+    elapsed = time.monotonic() - began
+    if reviewer is not None:
+        reviewer.stop()
+    return outcome, capture.observed[-1], elapsed, client, reviewer
+
+
+def test_p3x3_an_extension_end_to_end_in_a_container(
+    worker: Box, tag: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repair_docker_api: None
+) -> None:
+    """P3X3: the same extension end to end as P3X2, but the wrapper runs in a container under GNU timeout. The review
+    is granted, the sync writes the new deadline, the wrapper takes it, and the run ends with 124 at budget + slice;
+    today's conclude runs and the issue reads applied."""
+    lower_the_floor(monkeypatch)
+    try:
+        with live_server(tmp_path, mode="apply", slice_seconds=SHORT_SLICE) as server:
+            project_id = server.create_project(intents=1)
+            outcome, run, elapsed, _client, reviewer = _drive_container(
+                worker, server, project_id, tmp_path, monkeypatch, agent=stand_in(tag, leave=0.0)
+            )
+            assert isinstance(run.deadline, DeadlineRun), "the run took the wrapper path in the container"
+            assert reviewer is not None and reviewer.status == 201
+            assert outcome == "success"
+            assert run.result is not None and run.result.returncode == 124
+            assert 50 + SHORT_SLICE - 5 <= elapsed <= 50 + SHORT_SLICE + 20, elapsed
+            assert wait_for(lambda: _apply_status(server, run.run_id) == "applied", timeout=20)
+            assert server.run_view(run.run_id)["version"] == 2
+            # The wrapper ends the agent at its granted deadline as today's timeout would (W6, own-deadline ending):
+            # the group's TERM takes the plain child, but the TERM-ignoring and setsid children outlive it with no
+            # follow-up KILL, exactly as P3W9's own_deadline case (I3, the ending is today's). Sampled before cleanup.
+            time.sleep(SETTLE_SECONDS)
+            assert worker.survivors(tag) == ["noterm", "setsid"]
+    finally:
+        worker.kill_tagged(tag)
+
+
+def test_p3x5_two_runs_of_one_project_in_one_container_one_extended(
+    worker: Box, tag: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repair_docker_api: None
+) -> None:
+    """P3X5: two runs of one project share the container; one is reviewed and extended, the other is not reviewed. Each
+    has its own /tmp/cairn-repair/<run_id>/deadline, so the grant moves only the extended run (I4, spec 2.4). This reads
+    both deadline files from the one container at the end to check spec 2.4's "the other's file ... unchanged": the
+    unextended run's file still holds its first line (version 1, its own budget), while only the extended run's file was
+    moved, to version 2. The two runs are driven one after the other, not at once: the dispatcher's get_driver and lease
+    patches and the shadow-run capture are process-global, so two drives in parallel would race on which agent and run
+    each sees; distinct run ids give provably distinct file paths, and the per-run-id path mechanism itself is also
+    unit-tested in P3D3 (step 7). Both still register and end in the one container, each with its own run id and deadline
+    file. The unextended run ends at its budget; the extended one a slice later."""
+    lower_the_floor(monkeypatch)
+    extended_tag, plain_tag = f"{tag}ext", f"{tag}pln"
+    (tmp_path / "ext").mkdir()
+    (tmp_path / "pln").mkdir()
+    try:
+        with live_server(tmp_path, mode="apply", slice_seconds=SHORT_SLICE) as server:
+            project_id = server.create_project(intents=2)
+            _ext_outcome, ext_run, ext_elapsed, _ec, ext_reviewer = _drive_container(
+                worker,
+                server,
+                project_id,
+                tmp_path / "ext",
+                monkeypatch,
+                agent=stand_in(extended_tag, leave=0.0),
+                intent_id="i001",
+                worker_name="w1",
+                reviewer_body=pinned_extend,
+            )
+            worker.kill_tagged(extended_tag)  # clear the first run's survivors before the second run in the same box
+            # Refresh i002's claim: the first run's slice aged it past the intent timeout, so the second run's register
+            # would be refused not_claimed, as a real dispatcher re-heartbeats the intent it is about to work.
+            beat = server.call("POST", f"/projects/{project_id}/intents/i002/heartbeat", json={"worker": "w2"})
+            assert beat.status_code == 200, beat.text
+            _pln_outcome, pln_run, pln_elapsed, _pc, _pr = _drive_container(
+                worker,
+                server,
+                project_id,
+                tmp_path / "pln",
+                monkeypatch,
+                agent=stand_in(plain_tag, leave=0.0),
+                intent_id="i002",
+                worker_name="w2",
+                reviewer_body=None,
+            )
+            assert ext_reviewer is not None and ext_reviewer.status == 201
+            assert ext_run.run_id != pln_run.run_id
+            assert server.run_view(ext_run.run_id)["version"] == 2  # only the reviewed run moved
+            assert server.run_view(pln_run.run_id)["version"] == 1  # the other's deadline is unchanged
+            assert ext_run.result is not None and ext_run.result.returncode == 124
+            assert pln_run.result is not None and pln_run.result.returncode == 124
+            # Spec 2.4 names the OTHER run's deadline FILE unchanged: read both from the one container. The unextended
+            # run's file still holds its first line (version 1, offset = its budget 50); only the extended run's file
+            # was moved, to version 2. Two runs of one project share the container but never a file (I4).
+            assert worker.root(["cat", f"/tmp/cairn-repair/{pln_run.run_id}/deadline"])[1] == "1 50 end\n"
+            ext_file = worker.root(["cat", f"/tmp/cairn-repair/{ext_run.run_id}/deadline"])[1]
+            assert ext_file.split()[:1] == ["2"] and ext_file != "1 50 end\n", ext_file
+            assert 50 + SHORT_SLICE - 8 <= ext_elapsed <= 50 + SHORT_SLICE + 22, ext_elapsed  # extended by one slice
+            assert 50 - 8 <= pln_elapsed <= 50 + 22, pln_elapsed  # ended at its own budget
+    finally:
+        worker.kill_tagged(extended_tag)
+        worker.kill_tagged(plain_tag)
+
+
+def test_p3x9_a_host_networked_container_can_capture_after_sudo(tag: str) -> None:
+    """P3X9: a container with dispatch.example.yaml's settings (network_mode host, no cap_add) holds NET_RAW, so after
+    sudo it can open an AF_PACKET socket; as kali without sudo it cannot. This keeps the runbook's statement checked
+    (spec 2.5, 14): if it ever fails, the statement must be revisited."""
+    client = docker_client()
+    try:
+        client.images.get(IMAGE)
+    except (DockerException, requests.RequestException) as exc:
+        client.close()
+        pytest.skip(f"image {IMAGE} not available here (nothing is pulled): {exc}")
+    container = client.containers.run(
+        IMAGE,
+        ["sleep", "infinity"],
+        detach=True,
+        name=f"cairn-p3x9-{uuid.uuid4().hex[:10]}",
+        network_mode="host",
+        labels=LABEL,
+        cap_drop=[],
+        # A stand-in image's python3 is bound in through the same CAIRN_DEADLINE_TEST_MOUNTS as the worker fixture's,
+        # so this test runs (or skips, below) rather than hard-failing where the image has no built-in python3.
+        volumes=mounts(),
+    )
+    probe = "import socket; socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 3).close(); print('opened')"
+    try:
+        # Skip, do not fail, where python3 is absent, as open_box does for the other container tests: on a stand-in
+        # image without CAIRN_DEADLINE_TEST_MOUNTS set, the probe exec would return 127 (spec 9.10's check).
+        if container.exec_run(["python3", "-I", "-S", "-c", PYTHON_CHECK], user="root").exit_code != 0:
+            pytest.skip(f"{IMAGE}: no python3 3.8 or newer (set CAIRN_DEADLINE_TEST_MOUNTS for a stand-in image)")
+        as_root = container.exec_run(["python3", "-c", probe], user="root")
+        assert as_root.exit_code == 0 and b"opened" in (as_root.output or b""), as_root.output
+        as_kali = container.exec_run(["python3", "-c", probe])
+        assert as_kali.exit_code != 0 and b"opened" not in (as_kali.output or b""), as_kali.output
+    finally:
+        container.remove(force=True)
+        client.close()
+
+
+# P3X4 rows 14-17: the failure matrix's container rows (spec 2.3, 9.8). Each runs the research's stand-in agent (a
+# plain, a TERM-ignoring and a setsid child) through run_explore_task in the box, with the stop sequence's windows
+# shortened, and injects the failure the row names. The lost-claim rows use a 409 heartbeat, the cancel rows a cancel
+# from a thread; the dispatcher's kill()/cancel() run the stop sequence (spec 9.8).
+
+from cairn.dispatcher.protocol.client import ApiResult  # noqa: E402
+from cairn.dispatcher.workers.base import DriverResult  # noqa: E402
+
+
+class _StandInDriver:
+    def __init__(self, agent: list[str]) -> None:
+        self._agent = agent
+
+    def supports_conclude(self) -> bool:
+        return True
+
+    def prepare_session(self) -> None:
+        return None
+
+    def build_execute(self, worker_config: Any, prompt: str, session: Any) -> DriverResult:
+        return DriverResult(list(self._agent), session=None)
+
+    def extract_session(self, session: Any, stdout: str, stderr: str) -> Any:
+        return session
+
+
+class _LostClaim:
+    def __init__(self, project: Any) -> None:
+        from conftest import make_intent
+
+        self.project = project
+        self.released: list[Any] = []
+        self._intent = make_intent("i001")
+
+    def get_project(self, _pid: str) -> Any:
+        return self.project
+
+    def heartbeat(self, *_a: Any) -> ApiResult:
+        return ApiResult(409, {"detail": "claim lost"})
+
+    def release(self, project_id: str, intent_id: str, worker: str) -> ApiResult:
+        self.released.append((project_id, intent_id, worker))
+        return ApiResult(200, {})
+
+    def conclude(self, *a: Any, **k: Any) -> ApiResult:
+        return ApiResult(200, {"fact": {"id": "f002"}})
+
+
+def _short_stop_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cairn.dispatcher.repair import deadline as dl
+
+    monkeypatch.setattr(dl, "STOP_SECONDS", 1.0)
+    monkeypatch.setattr(dl, "STOP_RETRY_SECONDS", 0.2)
+    monkeypatch.setattr(dl, "TERM_WAIT_SECONDS", 1.0)
+
+
+def _capture_stop_fallback_causes(dl: Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record each stop-fallback cause the stop sequence reports (spec 9.8, 9.13: cause=write_failed when the stop
+    line's write raised, cause=not_read when it was written but the wrapper did not honour it, then term_failed if the
+    TERM could not be sent), so rows 14 and 15 can assert which cause they drive. Returns the list appended to."""
+    causes: list[str] = []
+    real_fallback = dl.DeadlineRun.stop_fallback
+    monkeypatch.setattr(
+        dl.DeadlineRun, "stop_fallback", lambda self, cause: (causes.append(cause), real_fallback(self, cause))[1]
+    )
+    return causes
+
+
+def _wrapped_lost_claim(
+    worker: Box, tag: str, monkeypatch: pytest.MonkeyPatch, *, budget: int = 30
+) -> tuple[Any, Any, _LostClaim, float]:
+    from conftest import make_intent, make_project
+
+    from cairn.dispatcher.runtime.cancellation import TaskCancellation
+    from cairn.dispatcher.tasks import explore as explore_task
+
+    monkeypatch.setattr(explore_task, "get_driver", lambda *_a, **_k: _StandInDriver(stand_in(tag, leave=0.0)))
+    run = wrapper_run(interval=2)
+    run.config.tasks.explore.timeout = budget
+    backend = deadline_backend(worker, run)
+    client = _LostClaim(make_project(intents=[make_intent("i001")]))
+    began = time.monotonic()
+    outcome = explore_task.run_explore_task(
+        run.config, client, backend, client.project, "facts: []\n", make_intent("i001"), run.worker, TaskCancellation()
+    )
+    elapsed = time.monotonic() - began
+    run.task_finished(outcome)
+    return outcome, run, client, elapsed
+
+
+def test_p3x4_row14_stop_write_fails_on_a_lost_claim(
+    worker: Box, tag: str, deadline_state: None, repair_api: ApiSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3X4 row 14: a lost claim on the wrapper path with the stop line's write failing (write_text_file raises); the
+    stop sequence falls back to TERM to the exec root's group, W7 ends the agent's group (KILL after its grace), and
+    only today's setsid child is left, within 9.8's bound (P3M37, P3M45). The write raised, so the fallback's cause is
+    write_failed (row 15 is the not_read cause); both causes are measured (spec 2.3, 9.8, 9.13)."""
+    from cairn.dispatcher.repair import deadline as dl
+
+    _short_stop_windows(monkeypatch)
+    terms: list[str] = []
+    real_term = dl._send_term
+    monkeypatch.setattr(dl, "_send_term", lambda *a: (terms.append("term"), real_term(*a))[1])
+    causes = _capture_stop_fallback_causes(dl, monkeypatch)
+    real_write = worker.manager.write_text_file
+
+    def failing_write(container_name: str, path: str, content: str) -> None:
+        if content == STOP_LINE:
+            raise OSError("the stop line's write failed")
+        return real_write(container_name, path, content)
+
+    monkeypatch.setattr(worker.manager, "write_text_file", failing_write)
+    try:
+        outcome, run, client, elapsed = _wrapped_lost_claim(worker, tag, monkeypatch)
+        assert outcome == "failed"
+        assert client.released == [("proj_001", "i001", "w1")]
+        # The TERM fallback reaches the exec root's group, so `timeout` passes on the wrapper's death from TERM (143),
+        # as P3W7's term_to_the_group case does; it is not the wrapper's own 124 stop-line exit (the write failed).
+        assert run.result is not None and run.result.returncode == 143
+        assert elapsed <= 2 + 25, elapsed  # the stop sequence's bound (spec 9.8)
+        assert terms == ["term"]  # the fallback's TERM, after the write failed
+        assert causes == ["write_failed"]  # the write raised: write_failed, not not_read (spec 9.8, 9.13)
+        time.sleep(SETTLE_SECONDS)
+        assert worker.survivors(tag) == ["setsid"]
+    finally:
+        worker.kill_tagged(tag)
+
+
+def test_p3x4_row15_cancel_when_the_stop_line_cannot_take_effect(
+    worker: Box, tag: str, deadline_state: None, repair_api: ApiSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3X4 row 15: a cancel on the wrapper path with the wrapper in its W11 fallback, reading nothing (spec 2.3, 9.8):
+    the stop line's write succeeds, but the wrapper never reads or honours it, so by STOP_SECONDS the inner call has not
+    returned and the stop sequence falls back with cause=not_read, TERM to the group (W7 ends the agent's group, KILL
+    after its grace); only today's setsid child is left, within 9.8's bound (P3M37, P3M45). The STOP_LINE write here is
+    swallowed (it reports success but writes nothing), standing in for a W11-fallback wrapper that would not read the
+    line physically on disk; P3W11 and P3W7 cover the wrapper's own W11 reading-nothing and its W7 ending. Row 14 is the
+    write_failed cause, so both causes of the fallback are measured (spec 9.13)."""
+    from conftest import make_intent, make_project
+
+    from cairn.dispatcher.repair import deadline as dl
+    from cairn.dispatcher.runtime.cancellation import TaskCancellation
+    from cairn.dispatcher.tasks import explore as explore_task
+
+    _short_stop_windows(monkeypatch)
+    terms: list[str] = []
+    real_term = dl._send_term
+    monkeypatch.setattr(dl, "_send_term", lambda *a: (terms.append("term"), real_term(*a))[1])
+    causes = _capture_stop_fallback_causes(dl, monkeypatch)
+    real_write = worker.manager.write_text_file
+
+    def swallow_stop_write(container_name: str, path: str, content: str) -> None:
+        # The stop line's write succeeds (write_stop() returns WRITTEN, so the dispatcher's `written` is True), but the
+        # file on disk keeps its first line, so the wrapper, reading it, never sees the stop line: the not_read case,
+        # as a W11-fallback wrapper that stopped reading would leave it (spec 9.8). Every other write is real.
+        if content == STOP_LINE:
+            return None
+        return real_write(container_name, path, content)
+
+    monkeypatch.setattr(worker.manager, "write_text_file", swallow_stop_write)
+    monkeypatch.setattr(explore_task, "get_driver", lambda *_a, **_k: _StandInDriver(stand_in(tag, leave=0.0)))
+    run = wrapper_run(interval=60)
+    run.config.tasks.explore.timeout = 30
+    backend = deadline_backend(worker, run)
+    client = _LostClaim(make_project(intents=[make_intent("i001")]))
+    cancellation = TaskCancellation()
+    threading.Timer(3.0, lambda: cancellation.cancel("project stopped")).start()
+    try:
+        outcome = explore_task.run_explore_task(
+            run.config, client, backend, client.project, "facts: []\n", make_intent("i001"), run.worker, cancellation
+        )
+        run.task_finished(outcome)
+        assert outcome == "cancelled"
+        assert client.released == [("proj_001", "i001", "w1")]
+        assert terms == ["term"]
+        assert causes == ["not_read"]  # the write succeeded but the wrapper did not read it (spec 9.8, 9.13)
+        time.sleep(SETTLE_SECONDS)
+        assert worker.survivors(tag) == ["setsid"]
+    finally:
+        worker.kill_tagged(tag)
+
+
+def test_p3x4_row16_no_final_kill_when_the_write_and_the_term_both_fail(
+    worker: Box, tag: str, deadline_state: None, repair_api: ApiSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3X4 row 16: a lost claim with the stop line's write and the TERM helper both failing; the stop sequence makes
+    no final kill(), so the wrapper, still alive, ends the agent at its granted deadline by W6's rule, with today's
+    leftovers at a deadline, and the agent never runs on without a deadline (P3M46). The budget is short so the
+    wrapper's own deadline comes soon."""
+    from cairn.dispatcher.repair import deadline as dl
+
+    _short_stop_windows(monkeypatch)
+    helpers: list[str] = []
+    real_kill = ManagedProcess._run_kill_helper
+    monkeypatch.setattr(
+        ManagedProcess, "_run_kill_helper", lambda self, digest: (helpers.append("kill"), real_kill(self, digest))[1]
+    )
+    monkeypatch.setattr(dl, "_send_term", lambda *a: (_ for _ in ()).throw(RuntimeError("the TERM helper failed")))
+    real_write = worker.manager.write_text_file
+
+    def failing_write(container_name: str, path: str, content: str) -> None:
+        if content == STOP_LINE:
+            raise OSError("the stop line's write failed")
+        return real_write(container_name, path, content)
+
+    monkeypatch.setattr(worker.manager, "write_text_file", failing_write)
+    try:
+        outcome, _run, client, _elapsed = _wrapped_lost_claim(worker, tag, monkeypatch, budget=8)
+        assert outcome == "failed"
+        assert client.released == [("proj_001", "i001", "w1")]
+        # The wrapper's own deadline (budget) ends the agent; it never runs on without a deadline.
+        assert wait_for(lambda: "agent" not in worker.survivors(tag), timeout=25)
+        assert helpers == []  # no final kill() was made after the TERM could not be sent (P3M46)
+        time.sleep(SETTLE_SECONDS)
+        assert "agent" not in worker.survivors(tag) and "setsid" in worker.survivors(tag)
+    finally:
+        worker.kill_tagged(tag)
+
+
+def test_p3x4_row17_cancel_after_term_failed_then_the_retry_sends_it(
+    worker: Box, tag: str, deadline_state: None, repair_api: ApiSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3X4 row 17: a cancel with the stop line's write and the TERM helper both failing once; no final cancel() is
+    made after the failed attempt, the scheduler's next passes start nothing until 30 s after it ended, and the first
+    pass after that pause sends the TERM, so the run ends cancelled with only the setsid child left, every cancel()
+    returning in under 50 ms (P3M53). The windows and the retry pause are shortened; their defaults are checked."""
+
+    from cairn.dispatcher.repair import deadline as dl
+    from cairn.dispatcher.repair.deadline import DeadlineProcess
+
+    assert (dl.STOP_SECONDS, dl.TERM_WAIT_SECONDS, dl.TERM_RETRY_PAUSE_SECONDS) == (10.0, 5.0, 30.0)
+    _short_stop_windows(monkeypatch)
+    shift = [0.0]
+    monkeypatch.setattr(dl, "_monotonic", lambda: time.monotonic() + shift[0])
+    outcomes: list[Any] = [RuntimeError("the TERM helper failed"), True]
+    real_term = dl._send_term
+
+    def term(*args: Any) -> bool:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return real_term(*args)
+
+    monkeypatch.setattr(dl, "_send_term", term)
+    real_write = worker.manager.write_text_file
+
+    def failing_write(container_name: str, path: str, content: str) -> None:
+        if content == STOP_LINE:
+            raise OSError("the stop line's write failed")
+        return real_write(container_name, path, content)
+
+    monkeypatch.setattr(worker.manager, "write_text_file", failing_write)
+    run = wrapper_run(interval=60)
+    run.config.tasks.explore.timeout = 120  # long, so only the stop sequence ends it
+    backend = deadline_backend(worker, run)
+    process = backend.build_exec_process(worker.name, {}, stand_in(tag, leave=0.0), timeout_seconds=120)
+    assert isinstance(process, DeadlineProcess)
+    process.start()
+    thread = threading.Thread(target=lambda: process.communicate(timeout=140), daemon=True)
+    thread.start()
+    try:
+        began = time.monotonic()
+        process.cancel("project stopped")  # the first attempt: write fails, TERM fails -> term_failed
+        assert time.monotonic() - began < 0.05
+        assert wait_for(lambda: process._stop_state == "term_failed", timeout=10)
+        shift[0] = 29.0
+        began = time.monotonic()
+        process.cancel("project stopped")
+        assert time.monotonic() - began < 0.05
+        time.sleep(0.3)
+        assert "agent" in worker.survivors(tag)  # before the 30 s pause: nothing sent, the agent is alive
+        shift[0] = 31.0
+        began = time.monotonic()
+        process.cancel("project stopped")  # the first call after the pause sends the TERM
+        assert time.monotonic() - began < 0.05
+        assert wait_for(lambda: "agent" not in worker.survivors(tag), timeout=10)
+        time.sleep(SETTLE_SECONDS)
+        assert worker.survivors(tag) == ["setsid"]
+    finally:
+        thread.join(timeout=15)
+        worker.kill_tagged(tag)

@@ -24,6 +24,7 @@ Every value is synthetic: made-up tokens, `test-model`, loopback stubs and a thr
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import grp
 import io
@@ -32,14 +33,22 @@ import logging
 import math
 import os
 import pwd
+import subprocess
 import sys
+import tarfile
+import threading
+import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import cairn_repair_agent
 import pytest
+import requests
+import uvicorn
 from agentkit import (
     BUDGET,
     CHECKED_ELAPSED,
@@ -62,6 +71,9 @@ from agentkit import (
     start_agent,
     write_run_copy,
 )
+from cairn_repair_agent import cli, config, isolation, pin, review
+from cairn_repair_agent.loop import RepairAgent
+from cairn_repair_agent.model import endpoint_of
 from conftest import (
     AGENT_GID,
     AGENT_UID,
@@ -82,11 +94,7 @@ from records import RUN_ID
 from test_clients import _test_certificates
 from test_final_review_agent import TEMP_LINE, make_temp
 
-import cairn_repair_agent
 from cairn.server.repair_models import ReviewRequest
-from cairn_repair_agent import cli, config, isolation, pin, review
-from cairn_repair_agent.loop import RepairAgent
-from cairn_repair_agent.model import endpoint_of
 
 # Phase 2's body (Phase 2 spec §6.5, §9.9), in the order the agent writes it.
 PHASE_2_KEYS = [
@@ -895,3 +903,255 @@ def test_the_digest_slice_comes_from_the_listing(
     (header,) = [line for line in digest.splitlines() if line.startswith("time used ")]
     assert header.endswith(f" | extensions used 0 | one extension = {slice_seconds} s")
     assert digest.count("one extension = ") == 1
+
+
+# --- P3X6: a Phase 2 agent against a Phase 3 server in apply mode (spec §2.7 I7, §17) --------------------------------
+
+# P3X6 runs the agent that Phase 3 is built on (BASE_REV, 228490e) against a Phase 3 server in apply mode, in the
+# agent's own suite: the server is served under uvicorn in this process, as test_review_server.py serves the app, and
+# the Phase 2 agent is taken with `git archive` and run in a subprocess with the base's repair-agent/src as its
+# PYTHONPATH (the paragraph on the Phase 2 code, §17). A Phase 2 agent never sends `reviewer_pinned`, so every extend
+# it posts is refused `reviewer_not_pinned` by the apply step (§7.2), and the review is still recorded.
+
+from conftest import AGENT_TOKEN as CONFTEST_AGENT_TOKEN  # noqa: E402
+
+from cairn.server import db, repair, repair_auth, repair_owner, repair_settings, services  # noqa: E402
+from cairn.server.app import app as cairn_app  # noqa: E402
+from cairn.server.routers import hints as hints_router  # noqa: E402
+from cairn.server.routers import intents as intents_router  # noqa: E402
+from cairn.server.routers import projects as projects_router  # noqa: E402
+
+BASE_REV = "228490e"  # <rev> (spec §17): the agent Phase 3 is built on; the register uses the Phase 3 server here
+REPO = Path(__file__).resolve().parents[2]
+P3X6_OWNER_CODE = "test-owner-code-of-the-agent-cross-00"
+P3X6_OWNER_HASH = repair_owner.hash_line(P3X6_OWNER_CODE, salt=b"test-salt-agent-crossxx")
+P3X6_DISPATCHER_TOKEN = "test-dispatcher-token-agent-cross-0001"  # noqa: S105 - a fake token
+P3X6_NOW = "2026-11-14T17:19:20Z"  # 1360 s after the run's start: its window (1350-1440 s) is open
+P3X6_STARTED_SECONDS_AGO = 1360
+
+
+def _git_archive(rev: str, path: str, dest: Path) -> Path:
+    """`git archive <rev> <path>` into dest, as switch_off_differential.py takes its base (spec §17); skipped if the
+    checkout has no history or lacks the commit."""
+    import shutil
+
+    if shutil.which("git") is None:
+        pytest.skip(f"no git to take the base commit {rev} with")
+    found = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    )
+    if found.returncode != 0:
+        pytest.skip(f"the base commit {rev} is not in this checkout (no history, or a clone that lacks it)")
+    archive = subprocess.run(
+        ["git", "-C", str(REPO), "archive", "--format=tar", rev, path], capture_output=True, check=True
+    ).stdout
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(dest, filter="data")
+    return dest / path
+
+
+@dataclass
+class _ApplyServer:
+    url: str
+    session: requests.Session
+
+    def call(
+        self, method: str, path: str, *, token: str | None = None, owner: bool = False, **kwargs: Any
+    ) -> requests.Response:
+        headers: dict[str, str] = {}
+        if token is not None:
+            headers[repair_auth.AUTH_HEADER] = token
+        if owner:
+            headers[repair_owner.OWNER_HEADER] = P3X6_OWNER_CODE
+        return self.session.request(method, self.url + path, headers=headers, timeout=30, **kwargs)
+
+    def reviews(self, run_id: str) -> list[dict[str, Any]]:
+        response = self.call("GET", f"/repair/runs/{run_id}", token=CONFTEST_AGENT_TOKEN)
+        assert response.status_code == 200, response.text
+        return response.json()["reviews"]
+
+
+@contextlib.contextmanager
+def apply_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_ApplyServer]:
+    """The Phase 3 app in apply mode (an owner code configured), its lifespan off, its clock frozen at P3X6_NOW, and
+    its reviewable floor lowered (the server's constant alone, since no Phase 3 dispatcher runs here, spec §17)."""
+    monkeypatch.setattr(db, "_db_path", None)
+    db.configure(tmp_path / "cairn.db")
+    repair.reset_memory()
+    repair_auth.reset()
+    repair_auth.configure_tokens(CONFTEST_AGENT_TOKEN, P3X6_DISPATCHER_TOKEN)
+    repair_settings.configure(apply=True, slice_seconds=900, owner_code_hash=P3X6_OWNER_HASH)
+    monkeypatch.setattr(repair, "REVIEWABLE_FLOOR_SECONDS", 0)
+    for module in (services, intents_router, projects_router, hints_router, repair):
+        monkeypatch.setattr(module, "utcnow", lambda: P3X6_NOW)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            cairn_app, host="127.0.0.1", port=0, log_config=None, access_log=False, lifespan="off", ws="none"
+        )
+    )
+    thread = threading.Thread(target=server.run, name="cairn-apply-server", daemon=True)
+    thread.start()
+    deadline_at = time.monotonic() + 10
+    while not server.started:
+        assert time.monotonic() < deadline_at and thread.is_alive(), "the test server did not start"
+        time.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        yield _ApplyServer(f"http://127.0.0.1:{port}", session)
+    finally:
+        session.close()
+        server.should_exit = True
+        thread.join(timeout=10)
+        repair.reset_memory()
+        repair_auth.reset()
+
+
+# The base agent, run in a subprocess: it builds its layout as the `layout` fixture does, configures the stub reviewer
+# and this server, writes the run's copy, and reviews one open window. A Phase 2 agent posts no reviewer_pinned.
+P3X6_DRIVER = r"""
+import json, os, sys
+from pathlib import Path
+
+import agentkit, conftest
+import cairn_repair_agent
+from cairn_repair_agent import config as agent_config
+from cairn_repair_agent import isolation
+
+work, server_url, model_url, project_id, run_id, out = sys.argv[1:7]
+work = Path(work)
+# Point the isolation check's fixed system paths at an empty folder, as the suite's autouse fixture does, so the
+# start is clean; a Phase 2 agent's review body is what this test reads, not its start.
+system = work / "system"
+system.mkdir()
+isolation.SYSTEM_ROOT = str(system)
+root = work / "transcripts"
+root.mkdir()
+state = work / "state"
+state.mkdir()
+os.chmod(state, 0o700)
+token_path = work / "agent.token"
+token_path.write_text(conftest.AGENT_TOKEN + "\n")
+os.chmod(token_path, 0o600)
+layout = conftest.Layout(
+    base=work,
+    config_path=work / "repair.yaml",
+    token_path=token_path,
+    root=root,
+    settings_path=root / agent_config.SETTINGS_FILE_NAME,
+    dispatch_path=work / "dispatch.yaml",
+    state_dir=state,
+)
+layout.write_config(
+    {
+        "token_file": str(token_path),
+        "dispatch_config_to_check": str(work / "dispatch.yaml"),
+        "transcripts": {"root": str(root)},
+        "state": {"dir": str(state)},
+    }
+)
+agentkit.configure(layout, server_url, reviewers=[conftest.reviewer_entry(base_url=model_url + "/v1")])
+agentkit.write_run_copy(root, run_id, project_id)
+agent = agentkit.start_agent(layout)
+agent.loop.poll_once()
+assert agent.loop.wait_idle(60), "the base agent's review did not finish"
+Path(out).write_text(json.dumps({"agent": cairn_repair_agent.__file__}))
+"""
+
+
+def test_a_phase2_agent_against_a_phase3_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_stub: Callable[..., ModelStub]
+) -> None:
+    """P3X6 (I7, §2.7): a Phase 2 agent (BASE_REV, run in a subprocess) reviews one open window on a Phase 3 server in
+    apply mode and posts an extend with no `reviewer_pinned`; the apply step refuses it `reviewer_not_pinned` and still
+    records the review (spec §7.2, §10.1)."""
+    base_src = _git_archive(BASE_REV, "repair-agent/src", tmp_path / "base").parent / "src"
+    with apply_server(tmp_path, monkeypatch) as server:
+        created = server.call(
+            "POST",
+            "/projects",
+            owner=True,
+            json={
+                "title": "t",
+                "origin": "start",
+                "goal": "finish",
+                "bootstrap_enabled": False,
+                "repair_enabled": True,
+            },
+        )
+        assert created.status_code == 201, created.text
+        project_id = created.json()["project"]["id"]
+        assert (
+            server.call(
+                "POST",
+                f"/projects/{project_id}/intents",
+                json={"from": ["origin"], "description": "d", "creator": "reasoner", "worker": None},
+            ).status_code
+            == 201
+        )
+        assert (
+            server.call("POST", f"/projects/{project_id}/intents/i001/heartbeat", json={"worker": "w1"}).status_code
+            == 200
+        )
+        run_id = uuid.uuid4().hex
+        register = server.call(
+            "PUT",
+            f"/repair/runs/{run_id}",
+            token=P3X6_DISPATCHER_TOKEN,
+            json={
+                "project_id": project_id,
+                "intent_id": "i001",
+                "worker": "w1",
+                "cli_type": "claudecode",
+                "execution": "container",
+                "budget_seconds": 1800,
+                "session_id": None,
+                "started_seconds_ago": P3X6_STARTED_SECONDS_AGO,
+                "locator": {"container": "cairn-dispatch-test", "prompt_marker": None},
+                "ceiling_seconds": 1800
+                + 900
+                + 30,  # a wrapper-path run, so the refusal is reviewer_not_pinned, not not_on_wrapper_path
+                "seal_margin_seconds": 10,
+            },
+        )
+        assert register.status_code == 201, register.text
+
+        stub = model_stub(Reply(body=chat_answer(EXTEND)))
+        out = tmp_path / "agent.json"
+        work = tmp_path / "agent-run"
+        env = {name: value for name, value in os.environ.items() if not name.startswith(("CAIRN_", "PYTHON"))}
+        env.update(
+            {
+                "PYTHONPATH": os.pathsep.join([str(base_src), str(Path(__file__).resolve().parent)]),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
+            }
+        )
+        work.mkdir()
+        driver = work / "driver.py"
+        driver.write_text(P3X6_DRIVER)
+        result = subprocess.run(
+            [sys.executable, "-B", str(driver), str(work), server.url, stub.url, project_id, run_id, str(out)],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 0, f"base agent failed (exit {result.returncode}):\n{result.stderr[-4000:]}"
+        report = json.loads(out.read_text())
+        assert Path(report["agent"]).resolve().is_relative_to(base_src.resolve()), report["agent"]
+        assert len(stub.requests) == 1  # the base agent made one model call
+
+        reviews = server.reviews(run_id)
+        assert len(reviews) == 1, reviews
+        (review,) = reviews
+        assert (review["decision"], review["source"]) == ("extend", "agent")
+        assert (review["mode"], review["applied"]) == ("apply", False)
+        assert (review["apply_status"], review["refused_by"]) == ("refused", "reviewer_not_pinned")
