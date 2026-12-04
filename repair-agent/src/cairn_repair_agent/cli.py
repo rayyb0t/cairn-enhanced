@@ -8,6 +8,11 @@ check the reviewer pin (owner decision O9, `pin.py`), before any client is built
 first reviewer's model client; log the `repair agent started` line. Every startup failure exits with code 2. Then
 `main` enters the review loop (`loop.run_agent`, §9.3 step 7): until SIGINT or SIGTERM, or for one poll with `--once`.
 
+The start also says whether the reviewer is pinned (Phase 3, spec §10.1), which every review body carries and on which
+the server's apply step decides: true only when the pin passed, the start found no isolation reason at all (waived or
+not, the state folder's included), and the reviewer is reached over https. It is computed, never required: it adds no
+startup error and no line (the started line's endpoint shows the scheme).
+
 This module imports neither `requests` nor the clients, nor the loop, at module level: they are imported only after
 the environment guard, so no TLS context or session can ever be made from the variables it removes.
 """
@@ -58,14 +63,16 @@ class StartedAgent:
     digest_tokens: int
     once: bool
     dry_run: bool
+    # Phase 3 (spec §10.1, I7): the review body's `reviewer_pinned`, false unless `start` found it true.
+    reviewer_pinned: bool = False
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cairn-repair",
         description=(
-            "Cairn repair agent, shadow mode: reviews each long explore run of a switched-on project once in its "
-            "75-80% window and records one decision, which is never applied."
+            "Cairn repair agent: reviews each long explore run of a switched-on project once in its 75-80% window "
+            "and records one decision; the server decides whether it is applied."
         ),
     )
     parser.add_argument("--config", required=True, metavar="PATH", help="the agent's own repair.yaml")
@@ -131,6 +138,12 @@ def start(args: argparse.Namespace) -> StartedAgent:
     # The reviewer pin, before any client is built or any request sent (O9): a changed reviewer stops the agent here,
     # after the WARNINGs above, which say who can change the reviewer.
     pin.check_reviewer_pin(config.state.dir, reviewer, endpoint_of(reviewer.base_url))
+    # Phase 3 (spec §10.1, I7): the pin has passed here (it matched or was written now; check_reviewer_pin raised
+    # otherwise). Pinned only with no isolation reason in the full list above, waived or not, so that neither
+    # --allow-shared-user nor a waived reason stands behind it, and with a reviewer reached over TLS: a plain-http one
+    # can be replaced at its own address without a pinned value changing. The settings file's reader accepts only a
+    # lower-case `http://` or `https://` base_url.
+    reviewer_pinned = not reasons and reviewer.base_url.startswith("https://")
     server = RepairServerClient(settings.server, token, api_key=server_api_key, ca_bundle=config.server_ca_bundle)
     model = build_model_client(reviewer)
 
@@ -160,6 +173,7 @@ def start(args: argparse.Namespace) -> StartedAgent:
         digest_tokens=digest_tokens,
         once=args.once,
         dry_run=args.dry_run,
+        reviewer_pinned=reviewer_pinned,
     )
 
 

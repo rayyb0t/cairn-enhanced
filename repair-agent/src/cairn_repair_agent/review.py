@@ -152,8 +152,9 @@ class Review:
     transcript_cut_seconds: float | None = None
     truncated: bool = False
 
-    def body(self, run: Mapping[str, Any], window: Window, review_id: str) -> dict[str, Any]:
-        """The body of `POST /repair/runs/{run_id}/reviews` (§6.5, §9.9)."""
+    def body(self, run: Mapping[str, Any], window: Window, review_id: str, *, reviewer_pinned: bool) -> dict[str, Any]:
+        """The body of `POST /repair/runs/{run_id}/reviews` (§6.5, §9.9), and Phase 3's `reviewer_pinned` (spec §10.1),
+        the started agent's: a JSON boolean, true only for True, after Phase 2's keys, which do not change."""
         version = run.get("version")
         return {
             "review_id": review_id,
@@ -169,6 +170,7 @@ class Review:
             "model": self.model,
             "digest": None if self.digest is None else self.digest[:DIGEST_POST_MAX_CHARS],
             "raw_output": None if self.raw_output is None else self.raw_output[:RAW_OUTPUT_POST_MAX_CHARS],
+            "reviewer_pinned": reviewer_pinned is True,
         }
 
 

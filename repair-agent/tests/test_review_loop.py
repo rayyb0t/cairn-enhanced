@@ -82,6 +82,7 @@ POSTED_KEYS = {
     "model",
     "digest",
     "raw_output",
+    "reviewer_pinned",
 }
 
 

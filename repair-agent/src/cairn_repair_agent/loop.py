@@ -21,6 +21,10 @@ other status (a redirect included: none is followed) are final errors. A review 
 server records the window as not reviewed. Codes and field names from the server are logged only when they are plain
 names, else as `other`. With `--dry-run` nothing is posted.
 
+Every body carries the started agent's `reviewer_pinned` (Phase 3, spec §10.1), on which the server's apply step
+decides whether an extend is applied. Posting does not change with it (§10.2): a 200 or 201 is done whatever its `mode`
+and `applied`, and a 409 (`sealed` included) or a 422 (`expected_version_required` included) is final.
+
 A failed poll is retried after `poll_interval`, doubling with each failure in a row, but never later than 15 s (or
 `poll_interval`, when that is longer): a window is open for at least 17 s (a 351 s budget), so after an outage the next
 poll still finds it open. An exception from a poll, which the server client turns into status 0 wherever it can, is a
@@ -144,7 +148,8 @@ class _Job:
 
 class RepairAgent:
     """The live agent's loop (§9.4) on a started agent's clients. `monotonic` and `sleep` are the agent's clock: tests
-    give a fake one. `reviewer` defaults to the first reviewer's client."""
+    give a fake one. `reviewer` defaults to the first reviewer's client. `reviewer_pinned` is the started agent's
+    (spec §10.1), false unless given."""
 
     def __init__(
         self,
@@ -156,6 +161,7 @@ class RepairAgent:
         exact: ExactSecrets,
         budget: int,
         dry_run: bool = False,
+        reviewer_pinned: bool = False,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         review_id: Callable[[], str] = new_review_id,
@@ -164,6 +170,7 @@ class RepairAgent:
         self.settings = settings
         self.server = server
         self.dry_run = dry_run
+        self.reviewer_pinned = reviewer_pinned
         self._monotonic = monotonic
         self._sleep = sleep
         self._review_id = review_id
@@ -204,6 +211,7 @@ class RepairAgent:
             exact=exact,
             budget=started.digest_tokens,
             dry_run=started.dry_run,
+            reviewer_pinned=started.reviewer_pinned,
             **options,
         )
 
@@ -324,7 +332,7 @@ class RepairAgent:
             # lost, which is fail-safe: it is not posted, and the server records the window as not reviewed.
             logger.error("repair review failed run=%s window=%s status=%s", run_id, number, POST_DEADLINE_PASSED)
             return
-        body = review.body(job.run, job.window, review_id)
+        body = review.body(job.run, job.window, review_id, reviewer_pinned=self.reviewer_pinned)
         delay = POST_RETRY_FIRST_SECONDS
         while True:
             timeout = min(POST_TIMEOUT_SECONDS, max(POST_TIMEOUT_MIN_SECONDS, job.deadlines.post - self._monotonic()))
