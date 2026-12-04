@@ -1320,6 +1320,183 @@ ERROR   repair module unavailable, running today's explore task project=%s      
 
 ---
 
+## 修复层（apply 模式，Phase 3）
+
+从 Phase 3 起，Dispatcher 可以让服务端执行的一个 `extend` 结论真正生效：被评审判定在推进的运行，不再在某一步中途被停止并收尾，而是把截止时间向后移一个时间片（默认 900 s）。这一切都加在修复侧内部，**调度器、Worker 与 `dispatch.yaml` 都不变**（`scheduler/loop.py`、`tasks/*`、`runtime/*`、`protocol/*`、`workers/*` 与 `dispatcher/config.py` 一行都不改）：一次运行要么走今天的**前向路径**（forward path，与影子模式字节级相同），要么走新的 **wrapper 路径**（截止时间包装路径）。影子模式、以及没有 opt-in 的部署，每一次运行都仍是前向路径。服务端一侧见 `docs/specs/server-protocol.md`「修复层（apply 模式，Phase 3）」。
+
+两者由 Dispatcher 自己环境中的 **opt-in** 决定，服务端的 apply 模式单独由服务端的环境开启；只有两者都打开，运行才可能走 wrapper 路径。
+
+### 模块结构的新增
+
+全部新增都在 `dispatcher/repair/` 内，没有别的 Dispatcher 文件改动：
+
+```text
+cairn/src/cairn/dispatcher/repair/
+  deadline_wrapper.py  新增：包装脚本，仅标准库，Python 3.8+；local 模式按路径运行，container 模式写入容器
+  deadline.py          新增：DeadlineBackend 与 DeadlineProcess（ObservedBackend/ObservedProcess 的子类）、
+                       DeadlineWriter、等待、停止序列及其 TERM 后备、截止时间线程（sync 与 seal）
+  settings.py          新增：opt-in 及其上限，以及设置快照
+  explore.py           编辑：run_explore_task_with_repair 中的后端类选择
+  shadow.py            编辑：登记体与 /end 体的新增字段、启动截止时间线程、只取一次结果
+  client.py            编辑：settings、sync 与 seal 调用，响应体有界且受保护地读取
+  housekeeping.py      编辑：修复侧启动时读 opt-in；每轮一步刷新快照，没有 opt-in 时立即返回
+```
+
+### opt-in 与设置快照
+
+- **opt-in**：修复侧启动时（`start_repair_side`，在调度器启动健康检查与任何运行之前调用），`settings.py` 从 Dispatcher 进程自己的环境读取两个变量，只读一次，并随即从 `os.environ` 中删除它们，使 `LocalBackend` 以 `{**os.environ, **env}` 启动 local Worker 时不会把它们传下去——local Worker 的环境因此与 Phase 2 相同。读到之前 opt-in 一律视为关闭；之后不再读取，改动要重启 Dispatcher。
+  - `CAIRN_DISPATCH_REPAIR_APPLY` 是 opt-in：恰好为 `1` 才打开（与服务端的 `CAIRN_REPAIR_APPLY` 规则相同）；其他任何值（含 `true`、`yes`）或未设置都保持关闭，且不记录任何东西，因此拼错的值只会让 Dispatcher 留在 Phase 2 的路径上。
+  - `CAIRN_DISPATCH_REPAIR_MAX_SLICE_SECONDS` 只在 opt-in 打开时读取，是它的**上限**：Dispatcher 从快照中接受的最大 `slice_seconds`，一个 60 到 7200 的十进制整数（与服务端对时间片的规则与范围相同），未设置时为 900。非法值以 WARNING 记 `repair deadline setting rejected name=%s`（只记名称，从不记值）并把 opt-in 关闭。服务端把时间片提到 900 以上时，这个上限要一起提高，否则每一次运行都留在前向路径（见下面的 over-cap WARNING）。
+  - 没有 opt-in 时，housekeeping 线程不发送任何 settings 请求，没有运行走 wrapper 路径、登记 ceiling、发送 sync 或 seal，无论任何 settings 回答怎么说（P1）：每一次运行都是 Phase 2 的前向路径，字节级相同，housekeeping 线程的请求与日志也都是 Phase 2 的。`dispatch.yaml` 与 `dispatcher/config.py` 不变。两个变量名都以读取它们的命令 `cairn dispatch` 开头，因此不会被当作服务端变量（每个服务端变量都以 `CAIRN_REPAIR_` 开头），也都不匹配副本的秘密名规则，脱敏不受影响。容器 Worker 设不了它们（它们设在 Dispatcher 启动处：宿主机，或 Compose 中宿主机上的 `docker-compose.repair-apply.yaml`，容器都够不到）；local Worker 能改设置 Dispatcher 环境的文件，影响它的下一次启动（Q18）。
+- **快照**：opt-in 打开时，housekeeping 线程每轮（`HOUSEKEEPING_INTERVAL_SECONDS`，60 s）在副本删除之前先取一次 `GET /repair/settings`，用线程已有的客户端（无令牌，连接 2 s、读取 10 s、不跟随重定向）。它的第一轮在启动检查完成后立即运行、不等待，因此线程一启动就带来这一轮的取用，而不会额外多发一次。没有 opt-in 时这一步在发请求之前就返回，因此从未 opt-in 的部署既不发送也不解析这个回答，Phase 2 对该线程的测试原样通过。取用自己捕获所有异常、不记录任何东西，宕机或 Phase 3 之前的服务端都不会多出一行；外层的 `_guarded("settings_snapshot", …)` 只是兜底。
+- 响应体至多读取 64 KiB，在 `try` 中由 `json.loads` 解析一次（捕获 `ValueError`、`RecursionError`），再用一个 pydantic 模型（`extra="ignore"`）按 Phase 3 服务端能报告的内容校验：`shadow` 布尔；`slice_seconds` 整数 60–7200；`max_extensions_per_run` 为 0 或 1；`max_detached_seconds` 为 0；`max_extended_runs` 与 `max_extensions_per_intent` 整数 0–16；缺失时后两者（`max_extensions_per_intent` 与 `max_detached_seconds`）默认 0——Phase 3 之前的服务端没有 `max_extensions_per_intent`，其快照因此从不允许 wrapper 路径。失败的请求、或不是 JSON 的响应体，保留上一份快照；能解析但违反规则的响应体清空快照并标记为坏，直到下一次有效回答到来（其间没有运行走 wrapper 路径，原因 `bad_snapshot`）。opt-in 打开时，一个遵守以上规则但 `shadow` 为假、`slice_seconds` 超过上限的回答会被当作快照保留并在 P1 处失败，因此每一次运行都走前向路径：它从不被削到上限后使用。housekeeping 线程这时记 `repair deadline snapshot over cap slice=%ss max_slice=%ss`（WARNING），每次被拒时间片变化记一次（第一个这样的回答，以及之后换了另一个时间片时）。因此一次 Phase 3 运行的 ceiling 至多是它的预算 + 上限 + 30 s（默认上限下为预算 + 930 s），无论服务端地址上回答的是什么；没有 opt-in 时没有运行有 ceiling。
+- 快照只在**不超过 150 s**（两个漏过的轮次加余量）时可用，更旧则当作没有。任务线程无 I/O 地读取它，锁从不跨 I/O 持有（与 `cached_state` 相同）。因此服务端重启进影子模式后，新运行从 Dispatcher 下一次成功取用快照起走前向路径，至多在它取入的最后一个 apply 模式回答之后 150 s；在此之前启动的运行仍可能走 wrapper 路径。
+
+### 路径选择
+
+在 `run_explore_task_with_repair` 中，当 `_new_shadow_run` 给出 `ShadowRun` 时，若运行开始时 P1–P4 成立则后端为 `DeadlineBackend`，否则为 Phase 2 的 `ObservedBackend`（不变）。P5–P8 在构造 execute 时检查；其中一条在那里失败，`DeadlineBackend` 像 `ObservedBackend` 一样原样转发该次构造（B1），该运行从此成为前向路径运行。
+
+| # | 规则 | 说明 |
+| --- | --- | --- |
+| P1 | Dispatcher 的 opt-in 打开，且一份不超过 150 s 的快照说 `shadow` 为假、`slice_seconds` 不超过 opt-in 的上限、且 `max_extensions_per_run`、`max_extended_runs` 与 `max_extensions_per_intent` 都 ≥ 1 | 影子模式与 Phase 2 完全相同。opt-in 只在 Dispatcher 自己的环境里，因此没有它时，服务端地址上回答什么都不走 wrapper 路径；有它时，这条对你的服务端的回答成立，而别人在服务端位置上给出的回答被上限约束在预算 + 上限 + 30 s 内 |
+| P2 | 项目在 `repair:` 的 `projects` 列表中（当列表存在时） | 修复代理只评审列出的项目，别的运行永远不会被扩展 |
+| P3 | Worker 类型是 `claudecode`、`codex` 或 `pi` | 只有这些会被评审 |
+| P4 | `config.tasks.explore.timeout ≥ 300 + 5 × margin`，`margin = max(10, runtime.interval + 5)` 至多 300 | 只有这样窗口 1 才可评审，登记也才接受该 margin |
+| P5 | 第一次 `build_exec_process` 的 `timeout_seconds` 是正整数、`command` 是列表 | `note_execute` 的要求 |
+| P6 | container 模式：容器的 `python3` 检查通过。local 模式：包装脚本是普通文件、`sys.executable` 是非空的绝对路径、且能读自己的 `/proc/self/environ` | 没有 `python3` 就没有 wrapper；W12 需要 `/proc` |
+| P7 | 包装脚本与第一条 deadline 行都已写入 | |
+| P8 | 准备过程中没有异常 | 钩子从不破坏运行 |
+
+P1 失败不记录任何东西（影子模式是常态，不是故障），因此影子模式下、以及面对 Phase 3 之前的服务端时，Dispatcher 的日志行就是 Phase 2 的。P1 最先检查，没有 opt-in 时它在第一个条件处就失败，无论快照如何，因此这一段里的行一个都不记。有 opt-in 时的例外是：本进程上一次收到的是 apply 模式快照、如今缺失或过旧，以及坏快照——`repair deadline wrapper not used project=%s intent=%s run=%s reason=%s`（INFO），reason 为 `no_snapshot` 或 `bad_snapshot`；超过上限只记 housekeeping 线程的 WARNING。其余规则记同一行，reason 各为：P2 `not_listed`；P3 与 P4 `not_reviewable`；P5 `bad_build`；P6 在 container 中为 `no_python3`、在 local 中为 `setup_error`；P7 `write_failed`；P8 `setup_error`。每个 reason 每进程只记一次。
+
+### 截止时间包装脚本
+
+`dispatcher/repair/deadline_wrapper.py`，以 `<python> -I -S <脚本> [--sigcont] <deadline 文件> <预算秒数> -- <agent argv…>` 调用；argv 构造器只在 container 模式加 `--sigcont`。只用标准库（`errno`、`os`、`resource`、`signal`、`stat`、`subprocess`、`sys`、`time`），在 Python 3.8+ 运行，没有任何由环境驱动的行为。规则（各有测试）：
+
+- **W1 会话与信号**：agent 以 `start_new_session=True` 启动，自成进程组。包装脚本只给 agent 的 pid 及其进程组发信号，从不给自己的组发（`killpg(0)`）：死于自身组信号的包装脚本会报告 -15、-9 或 143，这些都不被 `did_timeout` 接受。
+- **W2 第一个截止时间**：它自己的启动时刻加命令行给出的预算，用它自己的单调时钟。缺失、不可读、残缺或格式错误的 deadline 文件都不会缩短或延长运行。
+- **W3 行格式**：恰好 `<版本> <偏移> end` 三个 token、单空格分隔，ASCII 数字、无符号、无前导零，至多 64 字节，至多一个结尾换行，`偏移 ≤ 10,000,000`，`1 ≤ 版本 ≤ 2^62`。版本高于上一次所取的行，把截止时间设为**包装脚本的启动时刻加偏移**。偏移无需任何时钟，不受读取延迟与 sync 请求时刻影响，且正是服务端的 `deadline_at − started_at`。
+- **W4 终止停止行** `4611686018427387904 0 end`（版本 2^62、偏移 0）：无论之前取过什么版本都被执行，包括在包装脚本启动之前就写入的情况；没有合法版本比它高，因此被篡改的文件也压不过它，后来的 Dispatcher 总能停住更早的包装脚本。它的格式永不改变，包装脚本忽略任何四个 token 的行（为 Phase 4 的 mode 字段留出）。
+- **W5 读取**：启动时以及之后每秒 `os.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)`、`fstat` 必须是普通文件、至多读 65 字节。路径处是 FIFO、符号链接或目录时，截止时间照常生效且不阻塞。Docker 的 `put_archive` 替换文件的一瞬间文件会短暂缺失或为空，但从不残缺，W2 与 W3 已覆盖。
+- **W6 到期结束 agent**：到达命令行给的截止时间或文件里的某个截止时间时：给 agent 及其组发 TERM，带 `--sigcont` 时紧接着给两者发 SIGCONT；等 agent 至多 5 s；**只有 agent 仍存活才给组发 KILL**；收尸至多 1 s；退出 124。container 模式下这正是 GNU `timeout -k 5s` 的做法，local 模式下是 `LocalProcess._terminate` 的做法（不发 SIGCONT）。因此每种模式下，TERM 之后留下的进程与今天完全相同。**终止停止行之后**相同，但 KILL 在每种情况下都发给 agent 组，然后退出 124：停止行正是 `kill()` 与 `cancel()` 结束 container 运行的方式，而它们今天的对应物（helper exec）一次性 SIGKILL 整个组。宽限期内包装脚本仍每秒读一次文件：此时读到终止停止行会让这次宽限期的 KILL 变为无条件（如同停止行先到），宽限期继续走到结束（此时读到的任何其他行都不改变什么：已到的截止时间从不再移动）。
+- **W7 外部信号**（TERM、INT 或 HUP：ceiling 处的外层 timeout、停止序列的 TERM 后备，或 `LocalProcess.kill()`/`cancel()`）：按 W6 的到期情形处理，带 `--sigcont` 时含 SIGCONT，宽限期 3 s，然后包装脚本死于同一个信号（`SIG_DFL` 后 `os.kill(self)`），事先把 core 大小设为 0。**不带 `--sigcont`**（local）时，只有 agent 熬过宽限期才给其组发 KILL（如 `LocalProcess._terminate`），这个宽限期是 3 s，而 `LocalProcess` 给 CLI 5 s。**带 `--sigcont`**（container）时，宽限期之后每种情况都给组发 KILL。外部信号落在 W6 宽限期内：带 `--sigcont` 时把剩余宽限期截到 3 s 并让 KILL 变无条件；不带时让宽限期至多在信号到达后 4 s 结束。包装脚本在 agent 上以 0.25 s 为片等待，因此 0.25 s 内察觉信号。这保证包装脚本给 agent 组的 KILL 总比信号发送方随后（5 s 后）给包装脚本的 KILL 至少早 1 s。
+- **W8 继承的信号处置**：只为未被继承为「忽略」的信号安装处理器；`close_fds` 与 `restore_signals` 保持 Popen 默认（与 `LocalProcess` 相同）。经 W12 的还原之后，agent 得到的环境与不加包装的运行逐字节相同。
+- **W9 agent 自行结束**：包装脚本以 agent 的退出码退出，或死于自己的信号、不留自己的 core 文件，且不触碰任何遗留进程（正常结束时它们本就存活）。
+- **W10 输出**：从不写 stdout 或 stderr——那是 agent 的，会被解析出结果与会话 id。
+- **W11 自身失败**：每次读取都有保护（W5）。循环里的其他任何异常都切到一个后备：停止读取、等 agent 直到上一个有效截止时间，然后按 W6 对该截止时间结束它（含停止行）。它从不提前结束 agent。后备保留 W7 的处理器与规则：外部的 TERM、INT 或 HUP 仍结束 agent 组（container 中宽限期后每种情况都 KILL）再结束包装脚本——这是停止序列结束一个其停止行后备已不再读取的运行的方式。agent 启动之前：命令找不到为 127，不能运行为 126，无法解析的命令行为 125（只有 Dispatcher 的 argv 构造器才能产生这种命令行）。
+- **W12 隔离**：`-I` 忽略 `PYTHON*` 变量、用户 site 与脚本所在目录；`-S` 跳过 `site`（其 `.pth` 文件在 container 中单用 `-I` 会把错误打到 agent 的 stderr 上）；脚本按绝对路径命名、从不用 `-m`（`-m` 会把工作目录放到 `sys.path` 最前面而运行被植入的 `cairn/` 包）。**agent 得到的正是包装脚本启动时的环境**，即后端构造的那个。解释器在启动时会改自己的环境：在 C 或 POSIX 的 `LC_CTYPE` 下（没有 `LC_ALL`、也没有指向已安装非 C locale 的 `LC_CTYPE` 或 `LANG`），CPython 的 locale 强制（PEP 538）会设 `LC_CTYPE=C.UTF-8`，`-I` 关不掉它。因此启动 agent 之前，包装脚本把 `/proc/self/environ`（内核保存的进程初始环境）整段以字节读入一次，对每个在 `os.environb` 中与初始环境首个取值不同、或初始环境没有的名字，经 `os.environb` 把它设回或删除（由此改动 `Popen` 无 `env=` 时交给 agent 的 C 环境）；其余的 C 环境及其顺序、重复项、无 `=` 的项都不动。`/proc/self/environ` 读不到时环境保持原样，P6 与容器检查会把这样的宿主机或容器留在前向路径。
+- **W13 不用 `PR_SET_PDEATHSIG`**：被 SIGKILL 杀死的包装脚本会留下仍在运行的 agent，与今天 SIGKILL 杀 `timeout` 相同。
+
+### 构造 execute 与 ceiling
+
+`DeadlineBackend.build_exec_process` 在其第一次调用时（只针对 execute；第二次即 conclude 原样转发）：
+
+1. 用**原始的** argv 与预算调用 `run.note_execute(...)`，使 Claude Code 的 `--session-id` 仍在第一个 `--` 之前被找到。
+2. 检查 P5–P8，写入下面「deadline 文件」的文件。
+3. 用与 `run_worker_process` 逐个关键字相同的方式调用一次真实后端，只改 `command` 与 `timeout_seconds`，从不设 `kill_after_seconds`：
+
+| | command | timeout_seconds |
+| --- | --- | --- |
+| container | `python3 -I -S /tmp/cairn-repair/<run_id>/deadline_wrapper.py --sigcont /tmp/cairn-repair/<run_id>/deadline <预算> -- <argv>`，`ContainerManager` 再在前面加 `timeout -k 5s <ceiling>s` | ceiling |
+| local | `<sys.executable> -I -S <deadline_wrapper.py 的绝对路径> <私有目录>/deadline <预算> -- <argv>`（无 `--sigcont`），由 `LocalProcess` 以 `start_new_session=True`、项目工作目录为 cwd 运行 | ceiling |
+
+**ceiling** 为快照给出的 `预算 + max_extensions_per_run × slice + max_detached_seconds + 30`（其 slice 至多为 opt-in 的上限），至多 604800；O9 取值、1800 s 预算时为 2730 s。那 30 s（`CEILING_MARGIN_SECONDS`）保证包装脚本自己的截止时间（带 5 s 宽限期）总先于外层 timer 触发，并且多于包装脚本在截止时间之后收尾所需（6.25 s）。ceiling 在启动时定死，之后改上限只影响此后启动的运行。`run_worker_process` 打印的 `starting container exec … timeout=<预算>s` 仍显示预算（它在构造之前打印）；ceiling 由修复模块单独记一行。
+
+4. 返回包着真实进程的 `DeadlineProcess`。
+
+### deadline 文件与写入器
+
+- **位置**：container 为 `/tmp/cairn-repair/<run_id>/deadline`，包装脚本写在它旁边，都用真实后端的 `write_text_file`（Docker 的归档接口，不经 exec；root:root、0644，目录 0755），因此从不经 `DeadlineBackend.write_text_file`、也就从不变成 prompt marker（B3）。local 为 `tempfile.mkdtemp(prefix="cairn-repair-")` 的目录（0700）；行先写到相对目录描述符、以 `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` 打开的临时名，再带 `src_dir_fd`/`dst_dir_fd` 的 `os.replace`，从不用会跟随符号链接的 `LocalBackend.write_text_file`。execute 结束后删除该目录，真实构造或 `start()` 抛异常时立即删除。
+- **第一条行**：`1 <预算> end`，在构造之前写入，使包装脚本启动时读到的就是它命令行已经说的。
+- **写入器**（`DeadlineWriter`，每运行一个，每次写入全程持锁）：
+  - **D1 `write_stop()`**：写终止停止行；抛异常则在停止序列的 10 s 内每秒重试一次。一旦写过，之后任何种类的写入都被拒绝（在包装脚本下一次读取之前写在停止行之后的行会把它替换掉），且从第一次尝试起不再写扩展。
+  - **D2 `write_extension(version, offset)`**：仅当未停止、`version` 高于上一次所写版本、且 `当前偏移 < offset ≤ ceiling` 时才写。Phase 3 中截止时间从不前移，因此没有任何回答能把运行缩短，停止行是在截止时间之前结束运行的唯一方式。
+  - **D3** 偏移上界把一个错误的服务端回答、或被 local Worker 改过的数据库，都限制在启动时定死的外层 timeout 之内。
+  - **D4** 扩展写成功后，**已授予偏移**（Dispatcher 自己的截止时间：它记录的 execute 开始时刻加偏移）与已应用版本随之上升；写失败则两者都不变。
+
+### 等待与超限边界
+
+`run_worker_process` 调用 `process.communicate(timeout=预算 + 15)`。`DeadlineProcess.communicate(timeout)` 忽略该值（与 `LocalProcess` 一样）：
+
+1. 一个辅助线程做唯一的一次内层调用 `inner.communicate(ceiling + 15)`，保存其结果或异常。只调一次：更短的内层调用一到期就会结束运行，而 Phase 4 的 detach 也要用这同一个辅助线程。辅助线程起不来（`Thread.start()` 抛 `RuntimeError`）时，任务线程自己做这同一次内层调用，并每进程记一次 `repair deadline wait inline …`（WARNING）：包装脚本仍在已授予截止时间结束运行、外层 timeout 仍在 ceiling 处兜底，只丢了第 3 点的超限边界。异常从不逸出 `communicate`。
+2. 任务线程以至多 1 s 为片在辅助线程的事件上等待。辅助线程结束时返回其结果，或在任务线程上重抛异常，使 `run_explore_task` 的 `except Exception` 像今天一样处理。
+3. **边界**：以 Dispatcher 的时钟计，已授予截止时间之后 15 s 若辅助线程仍未结束：
+   - local 模式、且包装脚本进程已退出（`inner._process.poll()` 不是 None）：继续等。此时 `LocalProcess` 只是在合并它的两个读取线程，包装脚本在截止时间之后至多 6.25 s 退出，任务线程因此在截止时间 + 16.3 s 之内返回，仍在今天 local 的 17 s 边界内。
+   - 否则是一次**超限**（overrun）：包装脚本或其文件被篡改，或进程卡住。任务线程立即返回一个 `ProcessResult(returncode=124, stdout, stderr, timed_out=True)`，输出取自内层进程的私有缓冲区（codex、pi 的会话 id 在其中）。它为 `/end` 置 `deadline_overrun`，记 `repair deadline overrun …`，并在单独的线程上启动停止序列（以 `inner.kill()` 为最后一步）。任务随后走今天的 timeout 路径，在它有会话 id 的地方带上收尾摘要。
+4. container 模式无需异常：包装脚本在截止时间 + 6.25 s 退出，Docker 在其根退出后约 2 s 关闭 exec 流，远在 15 s 之内。
+5. Dispatcher 从自己记录的 execute 开始时刻（`ShadowRun.started_monotonic`）起计，它比包装脚本自己的启动早一个 exec 启动延迟（local 约 35 ms，container 约 0.1 s，副本持锁时至多再多 1 s）；今天的 `communicate(预算 + 15)` 也从同一时刻对 `timeout` 自己的启动计时，因此余量与今天相同。
+6. 若任务自己的 `cancel()` 先到，返回的结果带 `cancelled=True` 与该原因，无论内层结果是否带它们（保持今天的 `ProcessResult`）。
+7. `ShadowRun.execute_finished` 只调用一次，用返回给任务的那个结果；超限之后才到的真实结果被丢弃。
+
+### `kill()` 与 `cancel()`
+
+租约在记录失败后于自己的线程上调用 `kill()`；调度器主循环每一轮对已停止、已完成或已删除的项目调用 `cancel(reason)`。**停止序列**（container 模式，每运行只跑一次，第二次请求并入第一次）：写终止停止行（D1，写失败则每秒重试）；等辅助线程的内层 `communicate` 返回，至多 10 s；若停止行从未写成、或到时内层仍未返回，走下面的**后备**；然后调用最后一步（`inner.kill()` 或 `inner.cancel(reason)`，exec 已结束时是 no-op）。
+
+**后备**：停止行可能因为写入抛异常（`put_archive` 失败，或排在容器的归档流之后）、或包装脚本不再读它（W11 后备）而没能结束运行。只调最后一步只会结束 exec 根的组、`timeout` 与包装脚本，把 agent（在自己的会话里）留下、且没有任何截止时间。因此停止序列先给 exec 根的组发 TERM：经修复模块自己的 Docker 客户端做一次 helper exec，运行一份把 `-KILL` 换成 `-TERM` 的 `KILL_GROUP_SCRIPT`（相同的身份检查），以 `timeout -k 1s 3s` 为界。`timeout` 把 TERM 转给包装脚本，W11 后备保留的 W7 处理器按容器规则结束 agent 组（TERM、SIGCONT、3 s 宽限期、然后每种情况都 KILL）再死于 TERM，都在 `timeout` 随后发 KILL 的 5 s 之内。因此结束的进程与今天的 helper 相同。序列随后再至多等 5 s 内层 `communicate`，并只在 TERM helper 报告「已发出信号」时才调最后一步；若发不出（Docker 错误、没有结果，或判定不是「已发出」：无匹配进程、匹配不唯一、根不领导其组），就不调最后一步——否则会杀掉 `timeout` 与包装脚本、夺走 agent 的截止时间。此时包装脚本仍活着，会在它的已授予截止时间（W11 中为上一个有效截止时间）结束 agent，除非之后的 `cancel()` 先发了 TERM。它记 `repair deadline stop fallback … cause=%s`（WARNING），cause 为 `write_failed` 或 `not_read`，TERM 发不出时再记一次 `term_failed`。
+
+**`term_failed` 之后**：exec 仍在跑时，之后的一次 `cancel()` 用同样的 helper 与检查、在新的停止线程上重新发起 TERM 尝试并立即返回。每 30 s 至多一次（今天 `cancel()` 在一次慢失败尝试之后保持的停顿），从上一次尝试结束起算：30 s 或更久之后的第一次调用起下一次，其间或正在跑时的调用什么都不起。TERM 发出后序列照常走：至多 5 s 内层 `communicate`，然后 `inner.cancel(reason)`。重试不加日志行（该运行的 `term_failed` 只记一次）。租约的 `kill()` 只来一次、无人重复它。
+
+| 调用 | container 模式 | local 模式 |
+| --- | --- | --- |
+| `kill()` | 停止序列，在调用线程（租约自己的）上。没有先写停止行时，补丁后的 `kill()` 只结束 `timeout` 与包装脚本，agent 在自己的会话里带着没有截止时间继续跑；有停止行时退出 124、只剩一个 setsid 子进程。停止行有效时边界 10 s；经后备时约 22 s，有负载更久 | 直接透传：`LocalProcess` 给包装脚本组发 TERM，包装脚本结束 agent 组（W7）再死于 TERM，得 -15 |
+| `cancel(reason)` | 记下原因，在新线程 `repair-stop-<run_id>` 上启动停止序列并立即返回：所有项目共享的主循环从不等它（P3D8：50 ms 内）。之后的调用立即返回；以 `term_failed` 结束的序列之后，上一次 TERM 尝试结束 30 s 或更久之后的第一次调用在新停止线程上重启该尝试，同样立即返回。线程起不来时，停止行就地内联写入（一次归档写入，毫秒级），`cancel()` 不调 `inner.cancel` 就返回；调度器下一轮再调 `cancel()`，从已写的行继续 | 记下原因并透传：得 -15、`cancelled`，主循环至多阻塞 3 s 加收尸，宽限期内为 4 s |
+
+任务的路径在每种情况下都是今天的：`cancel_reason` 在退出码之前看到原因，租约的失败在 `kill()` 之前已记录，因此任务以 `cancelled` 或 `failed` 结束、释放且无摘要，与今天相同。
+
+### 截止时间线程：sync 与 seal
+
+由报告线程在登记得到 2xx 之后启动，是一个守护线程 `repair-deadline-<project>-<intent>`，带自己的 `RepairRunsClient`（报告线程的副本可能耗时 30 s，因此截止时间工作不能共用它的线程）。启动不了只意味着没有 sync、没有 seal：运行保持它已有的截止时间，报告线程记一次 `repair deadline sync failed … status=no_thread` 并照常走 Phase 2 的步骤。直到 execute 结束：
+
+- 每 `runtime.interval`：`POST /sync {"applied_version": <已应用版本>}`，连接 2 s、读取 3 s、不跟随重定向。回答体（2xx 与 409）至多读 64 KiB，在保护中解析进一个 pydantic 模型；其他都算没有回答。
+- 回答的 `version` 高于已应用版本、且其 `state` 为 `running` 或 `sealed` 时：`offset = deadline_at − started_at`（都是服务端整秒时间）；`write_extension(version, offset)`（D2）；成功则记 `repair deadline extended project=%s intent=%s run=%s version=%s offset=%ss`，并在下一次 sync 报告新版本。在 Dispatcher 自己的已授予截止时间已过之后才学到的新版本不写：包装脚本已在结束运行，服务端把该扩展标为 `not_delivered`。
+- Dispatcher 自己对剩余时间的估计（已授予截止时间 − now）达到 seal margin、且该版本尚未封存时：`POST /seal {"expected_version": <已应用版本>}`。`200`：已封存，记日志。`409 stale_version`：按上面处理回答里更新的版本，稍后再封存。`409 too_early`：下一个间隔再试。其他：什么都不做。
+- sync 与 seal 直接用 `classify()` 分类回答，从不经 `_answer`（后者那条每进程一次的 `repair shadow server not configured` WARNING 会在登记与 `/end` 仍能工作时谎称运行没被报告，还会用掉那个标志）。`not_configured` 回答（401、503 `token_not_configured`、没有修复 code 的 404，如回滚到 Phase 2 的服务端）停掉这次运行的 sync 与 seal 并保留截止时间。它与其他任何失败都只记一次 `repair deadline sync failed project=%s intent=%s run=%s status=%s`（每运行一次）。`state: ended` 的回答什么都不改：运行的结束是今天租约的事。
+
+margin 为什么够：一次授予落在截止点之前、至少早 margin 秒；下一次 sync 在一个间隔内跟上、回答在 3 s 内、写入毫秒级、包装脚本 1 s 内读到，而 `margin = max(10, interval + 5) ≥ interval + 3 + 1` 再加一秒写入。sync 跨过截止点都失败时，运行在它已有的截止时间结束，扩展为 `not_delivered`。
+
+### container 与 local 模式
+
+- **container**：Worker 镜像里必须有 `python3`（官方镜像有）。检查是在运行的容器里做一次 exec：`python3 -I -S -c "import errno, os, resource, signal, stat, subprocess, sys, time; open('/proc/self/environ', 'rb').read(); sys.exit(0 if sys.version_info >= (3, 8) else 3)"`，限 10 s，在该容器第一次走 wrapper 路径构造时于任务线程上做（用修复模块自己的 Docker 客户端），按容器的 **id** 缓存，因此同名重建的容器会重新检查。失败或超时的检查让该容器的运行走前向路径，只记一次 INFO。
+- **local**：包装脚本用 Dispatcher 自己的解释器（`sys.executable`）运行；`-I -S` 加绝对脚本路径使虚拟环境的包与工作目录无关。
+- **副本计划**不变（仍是 Phase 2 的）：窗口 1 就是 `[0, 预算]`，Phase 3 中没有更晚的窗口被评审。
+- **你的 Kali 宿主机**：local 模式，Claude Code 以你的账号登录。wrapper 路径不依赖任何 Worker key，CLI 的环境与工作目录都是今天的（W8、W12）。
+
+### Dispatcher 死亡、重启与关停
+
+- **死亡**：container 中 exec 不依赖它所连的客户端，包装脚本在上一个已授予截止时间结束运行（不是在 ceiling）。local 中今天死了 Dispatcher 的运行不受界限，有了包装脚本则在它的截止时间结束；local 运行的私有目录留在临时目录里。
+- **重启**：Phase 3 不保留任何重启记录（Phase 4 再做）。重启后的 Dispatcher 在旧运行的 claim 失效（`intent_timeout`，15 s）后重新派发该 Intent，旧运行则活到它上一个已授予截止时间，至多比今天多一个时间片。
+- **关停**：Ctrl-C 等待运行中的任务，因此一个扩展过的运行把它拉长至多一个时间片；SIGTERM 今天不安装处理器。
+
+### 报告线程的改动（`shadow.py`）
+
+- **登记体**：wrapper 路径上为 Phase 2 的键加 `ceiling_seconds` 与 `seal_margin_seconds`；前向路径上为 Phase 2 的确切键集（DS10）。
+- **退出 `/end` 体**：wrapper 路径上再加 `applied_version`，仅在超限之后加 `deadline_overrun: true`；前向路径上为 Phase 2 的。
+- wrapper 路径上登记成功之后，截止时间线程启动。其余每一步都是 Phase 2 的、按它的顺序。
+
+### 新增日志行
+
+新行都以 `repair deadline ` 开头，因此 Phase 2 的 `repair shadow …` 行（`cairn_repair_agent.export` 会解析）不变；没有一行持有会话 id、令牌、key、副本路径，或服务端回答里除版本、偏移、时间片或状态码之外的值；没有一行匹配 Phase 0 日志解析器的模式（其 `SPEC_LINES` 列表加入这十二行）。没有 opt-in 时一行都不记；有 opt-in、而快照说影子模式时，除启动时的 `repair deadline setting rejected` 外一行都不记。
+
+```text
+INFO    repair deadline wrapper used project=%s intent=%s worker=%s run=%s budget=%ss ceiling=%ss margin=%ss
+                                                                                        margin = 运行的 seal margin，不是 ceiling 的 30 s
+INFO    repair deadline wrapper not used project=%s intent=%s run=%s reason=%s          每 reason 每进程一次；没有 opt-in 时从不记，
+                                                                                        快照说影子模式时也不记
+INFO    repair deadline extended project=%s intent=%s run=%s version=%s offset=%ss
+INFO    repair deadline sealed project=%s intent=%s run=%s version=%s
+WARNING repair deadline sync failed project=%s intent=%s run=%s status=%s               每运行一次；status = HTTP 状态、0 或 no_thread
+INFO    repair deadline stop written project=%s intent=%s run=%s cause=%s               cause = kill | cancel | overrun
+WARNING repair deadline stop fallback project=%s intent=%s run=%s cause=%s              cause = write_failed | not_read，TERM 发不出时再记 term_failed
+WARNING repair deadline overrun project=%s intent=%s run=%s waited_s=%s
+WARNING repair deadline wait inline project=%s intent=%s run=%s                         每进程一次
+WARNING repair deadline write failed project=%s intent=%s run=%s kind=%s error=%s       每运行每 kind 一次；error 为异常类名；
+                                                                                        kind = wrapper | first_line（均为 P7）| extension | stop
+WARNING repair deadline setting rejected name=%s                                        启动时，opt-in 打开却因此被关闭
+WARNING repair deadline snapshot over cap slice=%ss max_slice=%ss                       被拒时间片每变化一次；每一次运行都走前向路径
+```
+
+---
+
 ## 配置字段速查
 
 ### `dispatch.yaml`

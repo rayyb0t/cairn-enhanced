@@ -588,9 +588,42 @@ LATEST AGENT MESSAGES (oldest first):
 
 ---
 
+## apply 模式（Phase 3）
+
+从 Phase 3 起，服务端可以执行修复代理的一个 `extend` 结论：在服务端开启了 apply 模式、且本次运行走了 Dispatcher 的截止时间包装路径（wrapper 路径）时，一次判定运行在推进的评审可以让这次运行多得一个时间片（默认 900 s），而不是在某一步中途被停止并收尾。apply 模式由服务端与 Dispatcher 各自的启动设置开启（见 `docs/specs/server-protocol.md`「修复层（apply 模式，Phase 3）」与 `docs/specs/dispatcher-design.md`「修复层（apply 模式，Phase 3）」）；是否执行由服务端决定，修复代理本身并不知道、也不需要知道服务端处于哪种模式：两种模式下它都照常评审并记录，从不自行延长、脱离或停止任何运行。提交的内容也只多出下面三点。
+
+### reviewer_pinned
+
+评审请求体新增一个字段 `reviewer_pinned`（布尔值）。`start()` 返回时持有的 `StartedAgent` 带上它，为真当且仅当三者同时成立：
+
+- R3 的评审模型固定（reviewer pin）检查通过——`start()` 能返回就意味着它通过，否则 `pin.check_reviewer_pin` 会抛出 `StartupError`；
+- `start()` 汇总的隔离原因列表为空。这个列表既含 `isolation.check` 的原因，也含 R3 加入的 `state_dir_*` 原因（因此一个被 `--allow-shared-user` 放行的 `state_dir_*` 原因也和其他原因一样，使之为假）。Phase 2 收尾修复为「修复代理能列出 Worker 临时输出」加的那条启动 WARNING 不是隔离原因，不进入这个列表，也不改变 `reviewer_pinned`；
+- 第一个评审模型（在线评审所用的那个）的 `base_url` 以 `https://` 开头。
+
+因此：带 `--allow-shared-user` 且有任何隔离原因启动时为假；指向明文 HTTP 评审模型（例如本机的模型服务）时也为假——它的评审照样被提交和记录，但服务端会把它的 `extend` 以 `reviewer_not_pinned` 拒绝执行（这是不变式 I7：只有固定过、且走 `https://` 的评审模型，其 extend 才会被执行；见 `server-protocol.md`「评审与执行步骤」）。启动行 `repair agent started … endpoint=%s` 已经显示该端点的 scheme，运行手册据此说明属于哪种情况。
+
+`Review.body` 相应新增 `"reviewer_pinned": <该值>`，请求体的其余部分不变。回放与门禁工具从不固定评审模型、也从不提交评审，因此从不发送这个字段。
+
+### 回答的处理
+
+提交之后对回答的处理与「记录」一致，apply 模式带来三点补充：
+
+- `expected_version` 仍取自运行视图的 `version`（Phase 2 恒为 1）。apply 模式下服务端对 `extend` 与 `detach` 要求它，缺失时回答 `422 expected_version_required`。这个 422 和其他 422 一样是最终的、不重试，按「记录」的规则记为 `repair review rejected as invalid … fields=…`（只记录字段名）。
+- 任何 409 都是最终的，新增的 `409 sealed`（服务端已封存该运行的当前窗口）也一样：记 `repair review refused … code=sealed` 并丢弃，不重试。
+- `2xx` 即完成，无论回答中的 `mode`（`shadow` 或 `apply`）与 `applied`（真或假）是什么：修复代理不据此改变任何行为。
+
+修复代理从不把窗口 2（一次扩展之后的那个窗口）当作开放：它的视图 `reviewable` 为假（`loop.py`），因此不会对它发起模型调用。
+
+### 措辞
+
+- 命令的 `--help` 描述（`cli.py`）与包的 docstring（`__init__.py`）不再说「影子模式……从不执行」，改为：修复代理在每次长 `explore` 运行 75%–80% 的窗口内对打开了开关的项目评审一次并记录一个决定，由服务端决定是否执行。
+- digest 可信头部中的时间片长度取自 `GET /repair/runs`（见「digest」的「可信」），默认 900 s（Phase 2 中服务端在该处报告 600）。门禁回放的默认时间片仍是 600（`replay.py`），因此运行手册以 `--slice-seconds 900` 回放，使回放出的 digest 措辞与在线一致。
+
+---
+
 ## 失败处理
 
-每条 `repair_review` 的提示都以 “Shadow mode: recorded, not applied.” 开头。下表中节点的文字是界面上的原文。
+这一前缀只在评审记录的 `mode` 为 `shadow` 时出现：影子模式下每条 `repair_review` 的提示都以 “Shadow mode: recorded, not applied.” 开头；apply 模式下（`mode` 为 `apply`）它不出现，取而代之的是按 issue 的 `apply_status` 给出的扩展状态行（已授予 / 已应用 / 未送达 / 未应用）与剩余时间（这些界面文字的权威位置是 `index.html`，`apply_status` 的语义见 `server-protocol.md`「评审与执行步骤」与「issue 携带的内容」）。下表中节点的文字是界面上的原文。
 
 | 失败 | 修复代理 | 服务端记录 | 节点（标题 / 关键行） |
 | --- | --- | --- | --- |
@@ -602,7 +635,7 @@ LATEST AGENT MESSAGES (oldest first):
 | 模型超时 | `continue`，`model_timeout` | 评审 | “…the repair model timed out.” |
 | 模型出错、拒绝、认证失败或 400 | `continue`，`model_error`，reason 例如 `refusal` 或 `context_truncated` | 评审 | “…the repair model failed.” |
 | 无效输出，包括 `max_tokens` | `continue`，`invalid_output` | 评审 | “…the repair model gave no valid answer.” |
-| 有效结论 | 按结论 | 评审 | “Repair review: extend +10 min”（或 continue、detach），然后是 reason、evidence、next step 与已用时间 |
+| 有效结论 | 按结论 | 评审 | “Repair review: extend +10 min”（或 continue、detach；“+N min” 取自时间片，Phase 2 默认 600 s＝10 min，apply 模式默认 900 s＝15 min），然后是 reason、evidence、next step 与已用时间 |
 | 提交时服务端不可达 | 重试直到提交截止时间 | `not_reviewed`，`agent_seen` | 同上 |
 | 迟到的提交，`409 window_closed` 或 `digest_too_late` | 记录并丢弃 | `not_reviewed` | 同上 |
 | 评审期间开关被关闭 | 记录并丢弃 | 无：开关已关闭 | 没有新的标记 |
@@ -820,7 +853,7 @@ volumes:
 
 在宿主机上，修复代理启动时会记录 `repair reviewer settings are writable by the dispatcher's user, local workers can change them path=%s`（WARNING）。这是预期的：设置文件属于你，local 模式下你的 Worker 以你的用户运行，因此它们也能修改它。评审模型固定限制了这样的修改能做的事：第一次启动时修复代理记下第一个评审模型（名称、地址、格式、模型、`proxy` 与 `ca_bundle`）并记录 `repair reviewer pinned reviewer=%s endpoint=%s proxy=%s ca_bundle=%s`（`proxy` 与 `ca_bundle` 为 `set` 或 `none`，从不记录值），之后这六项中任何一项变了，它就拒绝启动，而不是把 digest 发往新的地方。第一次启动信任设置文件在那一刻指定的评审模型，全新安装、升级之后与接受变更之后都是如此。local Worker 既能修改设置文件，也能修改 `dispatch.yaml` 的 `repair:` 部分，因此依赖固定之前，要把它与你自己设置的评审模型（你的服务商或模型服务给你的地址）核对，而不只是与 `dispatch.yaml` 核对。这一行不显示地址的路径、代理 URL 与 CA 文件的路径；固定文件按写入时的样子保存全部六项（不含 key），以 root 读取它：宿主机上运行 `sudo cat /var/lib/cairn-repair/state/reviewer-pin.json`，Compose 中运行 `docker compose -f docker-compose.yaml -f docker-compose.repair.yaml run --rm --no-deps --entrypoint cat cairn-repair /var/lib/cairn-repair/state/reviewer-pin.json`；非 root 的修复代理的固定文件在宿主机的目录中，以 `sudo cat datas/repair-state/reviewer-pin.json` 读取（见上面 Compose 服务中的「用户」）。局限见「启动」第 5 步：它不阻止 Worker 读取评审模型的 key 或修改其他设置（包括接收 agent 令牌与提交内容的 `server`），回放与门禁工具从不核对它，你的用户能不输密码运行 `sudo` 时它也不成立。
 
-**接受评审模型的变更**：修改 `dispatch.yaml` 中第一个评审模型的名称、地址、格式、模型、代理或 CA 文件（或把另一个评审模型排到第一位）之后，修复代理以 `repair reviewer changed since it was pinned fields=%s pin=%s` 拒绝启动。要接受这一变更，在重启 Dispatcher 之后：宿主机上运行 `sudo rm /var/lib/cairn-repair/state/reviewer-pin.json`，再启动修复代理；Compose 中运行 `docker compose -f docker-compose.yaml -f docker-compose.repair.yaml run --rm --no-deps --entrypoint rm cairn-repair /var/lib/cairn-repair/state/reviewer-pin.json`，再运行 `docker compose -f docker-compose.yaml -f docker-compose.repair.yaml up -d cairn-repair`；非 root 的修复代理的固定文件在宿主机的目录中，修复代理从你的覆盖文件副本启动：运行 `sudo rm datas/repair-state/reviewer-pin.json`，再运行 `docker compose -f docker-compose.yaml -f <你的覆盖文件副本> up -d cairn-repair`（见上面 Compose 服务中的「用户」；前面两条 Compose 命令删不到它的固定文件，还会把修复代理重新创建为使用卷的 root）。下一次启动固定新的评审模型并记录 `repair reviewer pinned …`：像第一次启动那样核对它固定的内容（见上一段）。不是你做的变更，意味着 Worker 或别的进程改变了评审模型：删除任何东西之前，先查看 `dispatch.yaml` 的 `repair:` 部分与设置文件。`max_tokens` 等其他设置、key 与其他评审模型不在固定之内，修改它们从不需要删除固定文件。
+**接受评审模型的变更**：修改 `dispatch.yaml` 中第一个评审模型的名称、地址、格式、模型、代理或 CA 文件（或把另一个评审模型排到第一位）之后，修复代理以 `repair reviewer changed since it was pinned fields=%s pin=%s` 拒绝启动。要接受这一变更，在重启 Dispatcher 之后：宿主机上运行 `sudo rm /var/lib/cairn-repair/state/reviewer-pin.json`，再启动修复代理；Compose 中运行 `docker compose -f docker-compose.yaml -f docker-compose.repair.yaml run --rm --no-deps --entrypoint rm cairn-repair /var/lib/cairn-repair/state/reviewer-pin.json`，再运行 `docker compose -f docker-compose.yaml -f docker-compose.repair.yaml up -d cairn-repair`。使用 Phase 3 的 `docker-compose.repair-apply.yaml` 时，把它作为第三个 `-f` 加到上面这两条 Compose 命令上，你自己的任何覆盖文件排在它之后：只用两个文件时，这条 `up -d cairn-repair` 会不带它重新创建服务端与 Dispatcher，从而关闭 apply 模式与 owner code，并把每一段隐藏的评审文本放回它的 issue（`tools/repair-phase3/README.md`）。非 root 的修复代理的固定文件在宿主机的目录中，修复代理从你的覆盖文件副本启动：运行 `sudo rm datas/repair-state/reviewer-pin.json`，再运行 `docker compose -f docker-compose.yaml -f <你的覆盖文件副本> up -d cairn-repair`（见上面 Compose 服务中的「用户」；前面两条 Compose 命令删不到它的固定文件，还会把修复代理重新创建为使用卷的 root）。下一次启动固定新的评审模型并记录 `repair reviewer pinned …`：像第一次启动那样核对它固定的内容（见上一段）。不是你做的变更，意味着 Worker 或别的进程改变了评审模型：删除任何东西之前，先查看 `dispatch.yaml` 的 `repair:` 部分与设置文件。`max_tokens` 等其他设置、key 与其他评审模型不在固定之内，修改它们从不需要删除固定文件。
 
 **从较早的 Phase 2 版本升级**：修复代理在它自己的状态目录中固定评审模型；评审模型固定之前的版本没有它。宿主机上，更新检出之后在检出中按以下顺序操作：
 1. 停止修复代理：Ctrl-C，或者它由 f 中的 systemd 单元运行时，`sudo systemctl stop cairn-repair`。

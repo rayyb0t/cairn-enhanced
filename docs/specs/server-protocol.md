@@ -433,6 +433,137 @@ def run_end_reason(run, intent, project, now, intent_timeout) -> tuple[str, str 
 
 ---
 
+## 修复层（apply 模式，Phase 3）
+
+从 Phase 3 起，服务端可以执行一个修复结论：**extend**。开启 apply 模式后，一次判定运行在推进的评审可以让这次运行多得一个时间片（默认 900 s），而不是在某一步中途被停止并收尾。apply 模式关闭时，一切与影子模式逐字节相同；项目开关关闭时，一切与今天相同。概念见上文「修复层（影子模式）」，接口见下文「接口列表」中的「修复层（apply 模式，Phase 3）」，Dispatcher 侧见 `docs/specs/dispatcher-design.md`，修复代理侧见 `docs/specs/repair-agent.md`。
+
+### apply 模式与上限
+
+执行模式与上限都是服务端的**启动设置**，在应用的 lifespan 中紧挨 `repair_auth.load_tokens()`、由新的 `server/repair_settings.py` 读取一次。没有任何 HTTP 请求能写它们；`GET /repair/settings` 只读地报告它们。
+
+| 变量 | 默认 | 接受的值 | 含义 |
+| --- | --- | --- | --- |
+| `CAIRN_REPAIR_APPLY` | 未设置 | `1` 请求 apply 模式；其他任何值或未设置都不请求 | |
+| `CAIRN_REPAIR_SLICE_SECONDS` | 900 | 60–7200 的整数 | 一次扩展增加多少时间 |
+| `CAIRN_REPAIR_MAX_EXTENSIONS_PER_RUN` | 1 | 0 或 1 | 每次运行至多一次扩展 |
+| `CAIRN_REPAIR_MAX_EXTENDED_RUNS` | 2 | 0–16 的整数 | 同时存活的、带扩展的运行数 |
+| `CAIRN_REPAIR_MAX_EXTENSIONS_PER_INTENT` | 1 | 0–16 的整数 | 一个 Intent 在其所有尝试上的扩展次数上限 |
+| `CAIRN_REPAIR_OWNER_CODE_HASH_FILE`、`CAIRN_REPAIR_OWNER_CODE_HASH` | 未设置 | 见「owner code」 | owner code 的哈希，来自文件或值。任一变量存在且为空值都使 code 不可用（从不是未配置），无论另一个是什么；否则文件变量只要存在就优先 |
+
+一个值只有是**十进制整数**（ASCII 数字、无符号、无前导零）且在范围内时才被接受。被拒的值以 WARNING 记 `repair setting rejected name=%s`（变量名，从不记值），保留默认，并阻止 apply 模式。
+
+apply 模式只在以下条件按此顺序都满足时启动：它被请求；没有任何设置被拒（否则 `apply_blocked_by: "bad_setting"`）；两个角色令牌都已配置（`repair_auth.roles_configured()`，否则 `tokens_not_configured`）；owner code 已配置且可用（否则 `owner_code_not_configured` 或 `owner_code_unusable`）。被请求但被阻止：一条 WARNING `repair apply mode not started reason=%s`，服务端以影子模式运行。成功：一条 INFO `repair apply mode on slice=%ss max_extensions_per_run=%s max_extended_runs=%s max_extensions_per_intent=%s`。服务端总能启动。
+
+`GET /repair/settings`（见下）报告：`shadow` 只在 apply 模式下为假；各 `max_*` 是生效的上限，因此影子模式下全为 0（那里什么都执行不了，与 Phase 2 相同）；`slice_seconds` 在两种模式下都是配置的时间片；`max_detached_*` 都为 0。设置对象在进程生命周期内驻留内存；测试用一个函数设置它（如 `repair_auth.configure_tokens`）。
+
+**读取之前与之后**：在 lifespan 读取之前，设置就是表中的默认值且未请求 apply 模式（影子模式、时间片 900、每个生效上限 0、owner code `not_configured`）。每个访问器无需读取就给出这些，因此以 lifespan 关闭的方式启动的应用（两处 Phase 2 测试这样启动）像 Phase 2 一样运行：打开 Repair 建的项目得到 201，`GET /repair/settings` 说 `shadow: true`。一旦某个测试配置了设置，这次读取不再改动它们（与 `load_tokens` 相同），因此在 `TestClient(app)` 之前配置它们的 fixture 会保留它们。`repair.reset_memory()`（Phase 2 的服务端 fixture 在启动服务端前调用它）同样忘记设置与 owner code 的状态，与一次重启相同：下一次 lifespan 重新读取环境。`repair.SLICE_SECONDS`（Phase 2 的 600）变为默认时间片 900，`repair_settings` 以它为默认；生效的时间片始终是这个设置。
+
+### owner code
+
+owner code 是部署者持有的一个口令，用来保护「打开/关闭 Repair 开关」「建项目时打开 Repair」与「查看评审细节」三类动作（见「需要 owner code 的动作」）。它在 Dispatcher 与 Worker 的角色令牌之外，从不代替角色令牌。
+
+**存储的哈希格式**：一行 `pbkdf2_sha256$<iterations>$<salt>$<hash>`：`iterations` 为 600,000 到 10,000,000 的十进制整数；`salt` 为 16 到 64 字节的标准 base64（RFC 4648，带填充）；`hash` 为恰好 32 字节的标准 base64；整行至多 256 个字符；去掉首尾 ASCII 空白。文件按 Phase 2 读取令牌文件的方式读取（至多 64 KiB 的普通文件，以 `O_NONBLOCK` 打开）。
+
+**状态**：变量只要在服务端环境中出现就算「已设置」，无论其值。任一变量存在且为空或仅含 ASCII 空白，都使 code 不可用，无论另一个是什么（因此 `CAIRN_REPAIR_OWNER_CODE_HASH=""` 挨着一个好的文件变量也不可用）；否则文件变量只要存在就优先（此时不解析值变量）。三个状态：
+
+- **未配置（`not_configured`）**：两个变量都不存在；每个受保护动作都与 Phase 2 相同（见「需要 owner code 的动作」），apply 模式无法启动。
+- **不可用（`unusable`）**：某个变量存在但其值为空或仅含 ASCII 空白，或文件不可读，或哈希行违反规则；以 WARNING 记 `repair owner code rejected reason=%s`（`empty`、`file_unreadable`、`malformed`），每个受保护动作都回答 503（失败即关闭，一处失误绝不让你的动作敞开）。空变量容易误传：`CAIRN_REPAIR_OWNER_CODE_HASH_FILE=$HASHFILE cairn serve` 而 `HASHFILE` 未设置，就把变量传成了「存在且为空」；Compose 中值为 `""` 或引用未设置的 `${…}` 也一样。Phase 2 的令牌加载器把空变量读作缺席（对角色令牌意味着 503），但 owner code 在此处不随它：这里「缺席」意味着动作敞开、且在那次启动把每一段隐藏的评审文本放回 issue（见「issue 携带的内容」），因此一个打错的哈希文件或一个空变量仍然把文本挡在外面。
+- **就绪（`ready`）**。
+
+`GET /repair/settings` 把状态报告为 `owner_code`：`"not_configured"`、`"unusable"` 或 `"ready"`；`roles_configured` 仍只有 Phase 2 的两个键。lifespan 读取之前状态为未配置，因此开关与建项目时打开 Repair 仍然敞开，与 Phase 2 相同；`repair.reset_memory()` 忘记状态与检查的记忆（记住的 code、拒绝行的计数与时间），与重启相同。
+
+**code 本身**：24 到 256 个 0x21–0x7E 的字符（命令以 `secrets.token_urlsafe(24)` 生成 32 个字符，192 位）。提交的值不满足这条规则时，不经任何哈希即为 `wrong`。
+
+**检查** `repair_owner.check(presented) -> "ok" | "missing" | "wrong" | "busy"`，在服务端的线程池中，从不在事件循环上：
+
+1. 缺少请求头：`missing`。值违反 code 规则：`wrong`。
+2. `sha256(code)` 以 `hmac.compare_digest` 与「上一次通过的 code 的 SHA-256」比较：`ok`。与「最近 64 个错误 code 的集合」比较：`wrong`。
+3. 否则做一次慢检查：`pbkdf2_hmac("sha256", code, salt, iterations)` 以 `hmac.compare_digest` 比较，持一把以 `acquire(blocking=False)` 取得的锁；另一个慢检查正持有它时：`busy`（429）。因此一股错误 code 的洪流至多占住 FastAPI 线程池 40 个线程中的一个。
+4. 结果像第 2 步那样被记住。
+
+**慢检查的代价**：凡能连到服务端端口的东西都能连到受保护接口，且不需要凭据（任何 Worker；Compose 中你网络上的任何主机）。每个不同的错误 code 把那个槽占住约 0.1 s，因此接连发错误 code 就一直占着它，而每次启动后第 2 步的快路径都是空的。洪流持续期间你自己的受保护动作会得到 429：你因此无法从仪表盘开关 Repair。要在此期间停止扩展，按「关闭 apply 模式」用两次重启关掉 apply 模式；要停止 digest，停掉修复代理或停掉项目；**不要为此移除 owner code**——没有它的一次启动会把每一段隐藏的评审文本放回 issue。阻塞式的锁会让洪流占住每个线程池线程，因此这里用非阻塞锁。
+
+**回答**（纯字符串 detail，界面直接显示）：401 `Owner code required`（missing）、401 `Owner code not accepted`（wrong）、429 `Owner code check busy, try again`（busy）、503 `Owner code is configured but unusable; see the server's start-up warning`（unusable）。细节接口（见下）在没有 code 时还回答 503 `Owner code not configured`。
+
+### 制作 owner code
+
+`uv run --project cairn python -m cairn.server.repair_owner new [--hash-file PATH [--replace]]`，一个新模块，因此 `cli.py` 不变：
+
+- 用 `secrets.token_urlsafe(24)`、16 字节的盐（`secrets.token_bytes`）、600,000 次迭代生成 code。
+- 在标准错误上打印一次 code，并提示把它存进密码管理器、绝不放进 Cairn 目录中的文件。它在任一流上写的每一行都以一个换行结尾。
+- 在生成任何东西之前拒绝（以退出码 2、标准错误上一行）：不带 `--hash-file` 时，标准输出与标准错误是同一个文件（相同的 `st_dev` 与 `st_ino`，如 `2>&1` 或一个伪终端），以免在宿主机上把 code 落进接收哈希的那个文件；以及，不论哪种形式，当它以 root 在容器之外运行（`os.geteuid()` 为 0，且模块常量 `repair_owner.CONTAINER_MARKERS`，即 `("/.dockerenv", "/run/.containerenv")`，两条路径都不存在，每次运行都以 `os.path.exists` 重新检查），因为 `sudo uv run …` 以 root 运行你的检出，而 local Worker 能改它。
+- 不带 `--hash-file`：在标准输出上只写哈希行与一个换行，供 `> owner-code.hash`。随后以 `sudo install` 安装一份属于 root 的副本，绝不在 sudo 下运行本命令。
+- Compose 中在运行着的服务端里以 `docker compose … exec -T cairn-server …` 运行，绝不用 `docker compose run` 或 `docker run`：那会新建容器，Docker 守护进程会把容器的标准输出与标准错误（其中有 code）交给它的日志驱动。exec 的输出只到客户端。因此 Compose 中运行手册的命令只重定向标准输出，并以计数行数来检查文件。
+- 带 `--hash-file`：没有 `--replace` 时拒绝已存在的文件；把哈希行与一个换行写到同目录下一个以 `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`、模式 0644 打开的临时文件，`fsync`、`os.replace`、再 `fsync` 目录。
+- 丢失的 code 以「生成新的并重启服务端」替换：服务端只在启动时读哈希。
+
+### 需要 owner code 的动作
+
+| 动作 | Phase 3 之前 | owner code 就绪 | 未配置 | 不可用 |
+| --- | --- | --- | --- | --- |
+| `PUT /projects/{id}/repair`，开与关 | 开放 | 需要 code | 开放（Phase 2） | 503 |
+| `POST /projects` 且 `repair_enabled: true` | 开放 | 需要 code，在写入任何东西之前检查 | 开放 | 503 |
+| `POST /projects` 不带它或为 `false` | 开放 | 不变：不检查，今天的语句 | 不变 | 不变 |
+| `GET /projects/{id}/repair/reviews`（新增） | — | 需要 code | 503 | 503 |
+| 打开 apply 模式、提高某个上限 | — | 没有 HTTP 路径：用新的启动设置重启服务端，且 apply 模式需要 code 已配置；Dispatcher 只在它自己的 opt-in 下才据 apply 模式行事 | apply 模式无法启动 | apply 模式无法启动 |
+| 停止（Phase 4） | — | 将需要 code | | |
+| agent 与 dispatcher 接口、`GET /repair/settings`、所有现有接口 | 不变 | 不变；owner code 从不代替角色令牌被接受 | | |
+
+### 数据模型与迁移
+
+`repair_runs` 在 `fact_id` 之后、`FOREIGN KEY` 子句之前追加四列，使新库与迁移后的旧库列顺序相同：
+
+```sql
+    ceiling_seconds INTEGER,                    -- 运行启动时的外层超时上限；NULL：前向路径，从未被扩展
+    seal_margin_seconds INTEGER,                -- 运行在其截止时间之前的封存裕量；NULL：10（Phase 2 的裕量）
+    applied_version INTEGER NOT NULL DEFAULT 1, -- Dispatcher 写进该运行 deadline 文件的最高版本
+    slice_seconds INTEGER,                      -- 运行登记时服务端的时间片；NULL：当前设置
+```
+
+- `state` 增加 `sealed`；列注释为 `running | sealed | ended（Phase 4 增加 detached、stop_requested）`。该列没有 CHECK，因此不需要为它迁移。
+- 新辅助函数 `_ensure_repair_run_columns(conn)` 在 `configure` 中、`_ensure_project_columns` 之后调用，用 `ALTER TABLE repair_runs ADD COLUMN …` 精确地补上每个缺失的列，因为 `CREATE TABLE IF NOT EXISTS` 从不给已存在的表加列。
+- **回滚**：Phase 2 的服务端在 Phase 3 的数据库上可以工作：`insert_run` 列出它的列、每次读取都是 `SELECT r.*` 且视图列出各键，`sealed` 行显示为 `sealed` 且不被列出，sweep 像结束任何未结束行一样结束它。
+
+### 窗口、封存与运行生命周期
+
+- **窗口**：`current_window(run)` 返回窗口 `n = slices_used + 1`。窗口 1 与 Phase 2 相同（`[started_at, deadline_at]`，`seconds = budget_seconds`，75% 打开、80% 关闭），其截止点 `review_accept_until` 为 `end − margin`，`margin` 为运行的 `seal_margin_seconds`，NULL 时为 10；可评审当且仅当行允许且 `seconds ≥ 300 + 5 × margin`（margin 为 10 时即 Phase 2 的 350 s）。**窗口 n > 1**（一次扩展之后）：`start = deadline_at − slice`、`end = deadline_at`、`seconds = slice`，`slice` 为运行的 `slice_seconds`、NULL 时为当前设置；分数与截止点相同；在 Phase 3 中**从不可评审**（每次运行只有一次扩展，其后没有动作能执行）。登记时的 `is_reviewable` 用登记的 margin 以同一条 `300 + 5 × margin` 判断，因此前向路径运行（margin NULL）保持 Phase 2 的 350 s。
+- **状态**：插入时 `running`；Dispatcher 在截止点之后封存时变 `sealed`；`ended` 与 Phase 2 相同。`LISTED_STATES` 仍是 `{"running"}`，因此封存的运行不进入评审列表；`LAPSE_EXEMPT_STATES` 仍为空，因此封存的运行像存活运行一样会过期并结束。封存从不改变版本（版本计的是截止时间的变化）。
+- **扩展之后的未评审规则**：扩展运行的窗口 1 由它的评审定案；窗口 2 不可评审，因此下一次 sweep 以「什么都不记录」把它定案（Phase 2 未评审规则的第 2 条）：扩展运行的窗口 2 永远不会得到「未评审」标记。
+- **一次扩展的 apply 状态**：保存在评审的存储细节与它的 issue 中（见「issue 携带的内容」），并在 `applied_version` 变化或运行结束时、在改动它们的同一事务内重算：
+
+| 状态 | 何时 |
+| --- | --- |
+| `granted` | 执行步骤移动了截止时间。issue 增加 `granted_version`、`previous_deadline_at`，以及新的 `deadline_at` 与 `slices_used` |
+| `applied` | 一次 sync 或 `/end` 报告 `applied_version ≥ granted_version`（Dispatcher 写了那一行），且运行一旦结束，它不是在更早的截止时间结束的 |
+| `not_delivered` | 运行以 `applied_version < granted_version` 结束；或它的退出报告为 `timed_out` 且退出时间落在 `previous_deadline_at − 10 s` 到 `previous_deadline_at + 30 s` 之间：它在更早的截止时间结束，包装脚本没来得及取那条写得太晚的行 |
+| `refused` | 执行步骤拒绝了它；`refused_by` 给出规则（见「评审与执行步骤」） |
+
+结束时间规则不需要任何时钟相互对齐（两个时间都是服务端的）：在更早截止时间结束的运行会在其后约 17 s 内结束，而取了扩展的运行要晚一个时间片或自行结束。只有因别的原因（例如 claim 丢失）在更早截止时间前后那 40 s 内结束的运行，才可能被误标，这是唯一的误差点。
+
+### issue 携带的内容
+
+没有配置 owner code 时（也就在影子模式下），`repair_review` issue 的键与 Phase 2 相同。**配置了 owner code 时（无论可用与否）**，每条新的 `repair_review` issue 只携带：
+
+| 键 | 谁能读 | 说明 |
+| --- | --- | --- |
+| `decision`、`mode`、`applied`、`window`、`run_started_at`、`elapsed_seconds`、`budget_seconds`、`window_seconds`、`deadline_at`、`slices_used`、`slice_seconds`（extend）、`texts_hidden` | 所有人 | 决定及其时序：「评审的结果」 |
+| `apply_status`、`refused_by`、`granted_version`、`previous_deadline_at` | 所有人 | 仅 apply 模式 |
+| `why`、`agent_last_seen_at`、`run_ended` | 所有人 | 仅未评审记录：修复代理是否运行过，而不是它判断了什么 |
+| `run_ended_at`、`end_reason`、`outcome` | 所有人 | Phase 2 的结束标记 |
+| `reason`、`evidence`、`next_step`、`display_truncated`、`fallback`、`model` | 仅 owner，经 `GET /projects/{id}/repair/reviews` | `fallback` 说明一次评审为何是自动的、`model` 说明是谁判断的，因此两者都算细节 |
+
+无论有没有 owner code、无论哪种模式，一次 extend 的 `slice_seconds`（在它的存储细节与 issue 中）都是运行的 `slice_seconds`，即一次授予加到它上面的时间片，运行没有时（Phase 3 之前登记的运行）为当前生效的时间片。一条未评审记录（服务端自己的）像一次 agent 评审一样携带服务端的 `mode`：影子模式下与今天一样写 `"shadow"`，apply 模式下写 `"apply"` 且 `applied: false`，因此 apply 模式服务端的「未评审」从不显示影子那一行。agent 从不读 issue，Dispatcher 虽解析 issue 但一个都不用，因此两者都不改变。
+
+**owner code 配置之前写下的、以及移除之后的 issue**：每条因为配置了 owner code 而缺少某个 owner-only 键的 `repair_review` issue 都带 `"texts_hidden": true`。
+
+- **启动时的隐藏**：每次在配置了 owner code（可用与否）的情况下启动时，lifespan 在一个事务中，把六个 owner-only 键从每条仍带其中之一的 `repair_review` issue 中移除、并加上 `"texts_hidden": true`（逐行 `UPDATE`，幂等），记一条 INFO `repair issue texts hidden count=%s`。完整文本仍留在 `repair_reviews` 中。
+- **启动时的还原**：每次在两个 owner-code 变量都不存在时（Phase 2 的状态；值为空的变量不算缺席）启动时，lifespan 做相反的事。它先在只读事务中读 `repair_review` issue：没有一条标了 `texts_hidden`（每个从未有过 owner code 的部署都如此）时就到此为止，不写、不记（那次启动因此是 Phase 2 的）。否则在一个事务中，每条标了 `texts_hidden` 的 issue 从它那条评审的存储细节取回 owner-only 键（agent 评审的文本按展示副本截断，与 `GET /projects/{id}/repair/reviews` 和 Phase 2 的 issue 用同一段代码），并去掉标记；存储细节无法解析的那条 issue 保持原样。还原了至少一条时记一条 WARNING `repair issue texts restored count=%s`：文本又能被 Worker 读到了，一次误把 owner-code 变量漏掉的启动不该无声地这么做（服务端只显示 WARNING 行）。之后一次带 owner code 的启动会再次隐藏它们。因此隐藏可以撤销，向 Phase 2 的回滚也不会丢掉 Phase 2 对早先评审的视图——只要到那时为止保留了修复表。
+- 任一遍失败都以 WARNING 记 `repair issue texts not hidden error=%s` 或 `repair issue texts not restored error=%s`（异常类名），服务端照常启动，下一次启动再试。
+
+**`repair_overrun` issue**：`/end` 报告 `deadline_overrun: true` 时，每运行记一次：`kind = 'repair_overrun'`、设置 `run_id`、细节 `{"deadline_at", "run_started_at", "budget_seconds", "slices_used", "applied_version"}`。`IntentIssue.kind` 是普通 `str`，因此没有模型改动；`load_intent_issues` 读取每种 kind。它由修复代码写进一条修复 issue，与 Phase 2 的标记方式相同。
+
+---
+
 ## 接口列表
 
 ### 全局设置
@@ -1320,6 +1451,131 @@ Body（`UpdateProjectRepairRequest`）：
 ```
 
 影子模式开启；600 s 的时间片只用于描述 extend 结论；所有动作上限都为 0。没有 `PUT`（FastAPI 返回 405），也没有更新模型：这些都是代码中的常量，`GET /settings` 与 `PUT /settings` 不受影响。从 Phase 3 起，执行模式与上限是服务端的启动设置，任何 HTTP 请求都不能改变它们。`roles_configured` 表示哪个角色配置了有效的令牌，`agent_last_seen_at` 是修复代理最近一次默认轮询的时间（尚未轮询过时为 null），运行手册用一次 `curl` 就能检查部署。
+
+### 修复层（apply 模式，Phase 3）
+
+Phase 3 的接口叠加在上面「修复层（影子模式）」的接口之上。概念见「修复层（apply 模式，Phase 3）」。登记、sync 与 seal 用 dispatcher 令牌，评审用 agent 令牌；开关、建项目时打开 Repair、查看评审细节三者改用 owner code（见「需要 owner code 的动作」）。两条新的运行接口（sync、seal）像 Phase 2 一样在一个以 sweep 开头的 `immediate_transaction()` 中处理、在事务之后再抛拒绝，错误用 Phase 2 带 code 的形状（`{"detail": {"code", "message", …}}`）；细节接口面向界面，用纯字符串 detail、只读事务、不做 sweep。请求模型扩展 `_RepairRequest`（忽略未知字段，拒绝 NaN 与 Infinity，替换孤立代理项）。`repair_auth.ENDPOINTS` 增加 `runs.sync` 与 `runs.seal`。
+
+#### PUT /repair/runs/{run_id}（登记：ceiling 与 margin）
+
+`RunRegisterRequest` 增加两个可选字段：
+
+| 字段 | 规则（违反时带 code 的 422 `bad_ceiling`） |
+| --- | --- |
+| `ceiling_seconds` | null，或满足 `budget_seconds ≤ ceiling_seconds ≤ 604800` 的整数 |
+| `seal_margin_seconds` | null，或 10–300 的整数；给出 `ceiling_seconds` 时必填，没有它时被拒 |
+
+- `IMMUTABLE_RUN_FIELDS` 增加这两个，因此同一 `run_id` 的后续登记不能改它们（`409 run_conflict`，「一次设定」）。
+- `insert_run` 写入它们、`applied_version` 为 1、`slice_seconds` 为该时刻服务端配置的时间片。ceiling 不与当前上限核对：它只约束一次运行，上限由执行步骤核对，因此以别的上限重启的服务端从不拒绝一个已经启动的运行。
+- 不带这两个字段的登记走 Phase 2 的检查、存 Phase 2 的行加这四个新列（`ceiling_seconds` 与 `seal_margin_seconds` 为 NULL、`applied_version` 为 1、`slice_seconds` 为配置的时间片），并回答 Phase 2 的 RunView 加它的四个新字段。
+
+#### POST /repair/runs/{run_id}/reviews（评审与执行步骤）
+
+`ReviewRequest` 增加 `reviewer_pinned: bool | None = None`。检查在 sweep 之后、同一事务中，按 Phase 2 的顺序，带三处新增（标「新」）：
+
+| # | 条件 | 回答 |
+| --- | --- | --- |
+| 1 | 运行不存在 | `404 run_not_found` |
+| 2 | 本窗口同一 `review_id` | 200 重放，附已存的评审与 issue |
+| 2a（新） | apply 模式，`decision` 为 `extend` 或 `detach`，且 `expected_version` 为 null | `422 expected_version_required` |
+| 3 | 本窗口已有另一个 agent 评审 | `409 already_reviewed` |
+| 4 | 服务端的未评审记录 | `409 window_closed` |
+| 5 | 开关关闭 | `409 repair_disabled` |
+| 6 | 运行已结束 | `409 run_ended` |
+| 6a（新） | `state` 为 `sealed` | `409 sealed` |
+| 7 | 不是当前窗口 | `409 wrong_window` |
+| 8 | 不可评审 | `409 not_reviewable` |
+| 9 | 早于 `review_opens_at` | `409 too_early` |
+| 10 | 到了或过了截止点（`review_accept_until`） | `409 window_closed` |
+| 11、12 | digest 太早、太晚 | `409 digest_too_early`、`digest_too_late` |
+| 13 | 给出 `expected_version` 且 ≠ `version` | `409 stale_version` |
+
+检查 6a 只会由「某个没有已存记录的窗口（检查 2–4 在先）、对一个开关打开且存活的运行（检查 5、6）」的评审到达。在 Phase 3 中它回答扩展运行永不可评审的窗口 2，以及一个在截止点仍无记录的窗口 1。
+
+随后，仍在同一事务中，**执行步骤**决定，`record_agent_review` 像今天一样存评审（`mode` 为服务端的模式、带执行步骤的结果），授予时再跟一条 `UPDATE`：
+
+1. 影子模式：不做别的（Phase 2）。
+2. `continue`：没有可执行的；记 `mode: "apply"`、`applied: false`、无 `apply_status`。
+3. 否则，按此顺序第一条失败的规则给出 `apply_status: "refused"` 与它的 `refused_by`，且什么都不改：
+   1. `detach`：`detach_not_enabled`（Phase 4）。
+   2. `reviewer_pinned` 不为 `true`：`reviewer_not_pinned`（I7）。
+   3. `ceiling_seconds` 为 NULL：`not_on_wrapper_path`（这次运行拿不到新截止时间）。
+   4. `slices_used ≥ max_extensions_per_run`：`limit_per_run`。
+   5. `SELECT COALESCE(SUM(slices_used), 0) FROM repair_runs WHERE project_id = ? AND intent_id = ?`（Repair 打开期间登记过的每次尝试，含已结束的）`≥ max_extensions_per_intent`：`limit_per_intent`。
+   6. `SELECT COUNT(*) FROM repair_runs WHERE slices_used > 0 AND (ended_at IS NULL OR deadline_at > ?)`，`?` 为服务端时间减 60 s：`≥ max_extended_runs`：`limit_extended_runs`。一个扩展运行在它的行未结束时、以及行结束后直到超过其已授予截止时间 60 s 为止，都占着一个名额（无论什么结束了它），因为它的进程可能比它的行活得久。
+   7. `deadline_at + slice > started_at + ceiling_seconds`（`slice` 为运行的 `slice_seconds`）：`limit_ceiling`。
+4. 授予：`UPDATE repair_runs SET deadline_at = ?, version = version + 1, slices_used = slices_used + 1, updated_at = ? WHERE run_id = ? AND version = ? AND ended_at IS NULL AND state = 'running'`，新的 `deadline_at` 为旧的加运行的 `slice_seconds`。行数不是 1 时以 `refused_by: changed` 拒绝（`BEGIN IMMEDIATE` 使之不可达，只是护栏）。存储细节与 issue 得到 `apply_status: "granted"`。
+
+规则 7 与授予都用运行的 `slice_seconds`（登记时存下的），从不用当时生效的设置，因此以别的时间片重启服务端之后，一次运行的截止时间仍按它登记时的时间片移动，窗口 2 正好是那个时间片，规则 7 仍把截止时间压在启动时定死的 ceiling 之内。
+
+回答保持 Phase 2 的形状 `{"created", "mode", "applied", "review", "issue"}`，其中 `ReviewResponse.mode: Literal["shadow", "apply"]`、`applied: bool`。其中的 issue 是上面「issue 携带的内容」所说的：配置了 owner code（就绪或不可用）时为决定级 issue。`applied` 只有 `granted` 时为真。重放（检查 2）回答已存的值。影子模式下回答与 Phase 2 只差在它的 issue（一次 extend 的 `slice_seconds` 是「issue 携带的内容」所说的时间片；配置了 owner code 时为决定级 issue）。时间片为 600 且未配置 owner code 时（如 P3X1、P3S22），回答逐字节就是 Phase 2 的。
+
+提交之后的日志行：影子模式为 Phase 2 那一行，含其字面 `mode=shadow applied=false`；apply 模式为另一种格式 `repair review recorded … mode=apply applied=%s`，`applied` 写成小写的 `true` 或 `false`；再加 `repair extension granted run=%s version=%s deadline_at=%s` 或 `repair extension refused run=%s reason=%s`（INFO）。
+
+#### POST /repair/runs/{run_id}/sync
+
+dispatcher 令牌，`runs.sync`。请求体 `{"applied_version": n}`，`n` 为 ≥ 1 的整数。在一个事务中：sweep；`404 run_not_found`；`n > version` 时带 code 的 `422 bad_applied_version`；`applied_version = max(applied_version, n)`，上升时重算 apply 状态。它不检查开关（中途关掉开关的运行保留已授予的截止时间），对已结束的运行也有效（回答那时说 `ended`）。今天的心跳及其回复不变，因此没有任何运行状态变化会以 403 或 409 心跳到达 Dispatcher。回答 200，`SyncResponse`：
+
+```json
+{"run_id": "5f2c…", "state": "running", "version": 2, "started_at": "…",
+ "deadline_at": "…", "remaining_seconds": 1336, "seal_margin_seconds": 10,
+ "ceiling_seconds": 2730, "applied_version": 1, "server_time": "…",
+ "window": {"number": 2, "start_at": "…", "end_at": "…",
+            "review_accept_until": "…", "reviewable": false}}
+```
+
+`state` 为视图状态（`running`、`sealed`、`over_budget`、`ended`）；`remaining_seconds` 一旦结束为 null。
+
+#### POST /repair/runs/{run_id}/seal
+
+dispatcher 令牌，`runs.seal`。请求体 `{"expected_version": n}`。在 sweep 之后的一个事务中：`404 run_not_found`；`409 run_ended` 附 `end_reason`；`version ≠ n` 时 `409 stale_version` 附 `SyncResponse` 字段（一次扩展落地了，由 Dispatcher 写它）；服务端时钟早于当前窗口截止点时 `409 too_early` 附 `remaining_seconds` 与 `review_accept_until`；否则 `state = 'sealed'`（幂等）并 200 附 `SyncResponse` 字段。版本不变。`too_early` 保证封存的运行总已过它的截止点，因此以服务端自己时钟计的截止点仍是关闭决定窗口的那条规则；没有任何东西依赖 seal 的到达，一次丢失的 seal 什么都不改变。
+
+#### POST /repair/runs/{run_id}/end（新增字段）
+
+`RunEndRequest` 增加 `applied_version: int | None`（≥ 1）与 `deadline_overrun: bool | None`。在一次退出报告上：`applied_version = max(stored, given)`，给出的值高于运行的 `version` 时被忽略而不是被拒；这两者各自只在请求带它时才加进 `outcome_json`（因此前向路径运行的 `outcome_json` 就是 Phase 2 的）；重算 apply 状态；且 `deadline_overrun: true` 为该运行插入一条 `repair_overrun` issue（除非已有一条）。其余都是 Phase 2 的。
+
+#### GET /repair/settings（新增字段）
+
+`RepairSettingsView` 在其最后一个字段 `agent_last_seen_at` 之后增加四个字段；FastAPI 响应模型丢弃未声明的键、并按模型字段顺序回答，因此模型随回答一起变。`RolesConfigured` 不变。
+
+```json
+{"shadow": false, "slice_seconds": 900,
+ "max_extensions_per_run": 1, "max_extended_runs": 2, "max_detached_per_project": 0,
+ "max_detached_total": 0, "max_detached_seconds": 0,
+ "review": {"open_fraction": 0.75, "close_fraction": 0.8, "accept_margin_seconds": 10, "min_window_seconds": 350,
+            "digest_time_margin_seconds": 5, "reviewable_cli_types": ["claudecode", "codex", "pi"]},
+ "roles_configured": {"agent": true, "dispatcher": true},
+ "agent_last_seen_at": "…",
+ "max_extensions_per_intent": 1, "apply_requested": true, "apply_blocked_by": null, "owner_code": "ready"}
+```
+
+键顺序正好是：Phase 2 的十个键（`shadow`、`slice_seconds`、`max_extensions_per_run`、`max_extended_runs`、`max_detached_per_project`、`max_detached_total`、`max_detached_seconds`、`review`、`roles_configured`、`agent_last_seen_at`，顺序不变），然后 `max_extensions_per_intent`、`apply_requested`、`apply_blocked_by`、`owner_code`。`owner_code` 为 `"not_configured"`、`"unusable"` 或 `"ready"`。仍然没有 `PUT`（405）。`GET /repair/runs` 的 `shadow` 与 `slice_seconds` 改为取自设置而不是常量；`RunView` 增加 `ceiling_seconds`、`seal_margin_seconds`、`applied_version` 与 `slice_seconds`（agent 忽略它们，评估工具可以读）。
+
+#### PUT /projects/{project_id}/repair 与 POST /projects（owner code）
+
+- **开关**：与 Phase 2 相同，但先做「需要 owner code 的动作」里的 owner 检查，作为一个 `def` 依赖，在使用请求体之前、写入任何东西之前；被拒的请求什么都不写，至多记一行 owner 拒绝行（code 错或检查忙；缺请求头不记）。`repair switch …` 的 WARNING 不变。
+- **建项目时打开 Repair**：`create_project` 以它的第一条语句、在 `with get_conn() as conn:` 之前，增加两行：`if body.repair_enabled: repair_owner.require_owner(request, "projects.create")`（函数是 `def`，因此在线程池里运行）。为此文件增加恰好一行 import `from cairn.server import repair_owner`，放在 import 排序器会放的位置，即 `from cairn.server.db import get_conn` 之前。文件其余一切不变；事务内与事务后原有的 `if body.repair_enabled:` 块保持原样。因此这次检查不持有连接、也不持有写锁：一股建项目上的错误 code 洪流不会把 Worker 的心跳或 claim 挡在 SQLite 写锁之后。被拒的请求什么都不写。没有 `repair_enabled`、或为 `false` 的请求体从不到达它，因此它的 SQL 与回答都是今天的。
+
+#### GET /projects/{project_id}/repair/reviews（owner 查看评审细节）
+
+需要 owner code。未知项目回答 `404 Project not found`。按从新到旧回答该项目的 agent 评审：
+
+```json
+{"reviews": [{"issue_id": 42, "run_id": "5f2c…", "intent_id": "i014", "window": 1, "decision": "extend",
+              "created_at": "…", "reason": "…", "evidence": ["…"], "next_step": "…", "fallback": null,
+              "model": "…", "display_truncated": false}]}
+```
+
+这些文本是 Phase 2 放进 issue 的**展示副本**（reason ≤ 400、evidence ≤ 4 × 200、next step ≤ 200、model ≤ 64 个字符），由与 §7.9、Phase 2 的 issue 相同的代码从 `repair_reviews.detail_json` 中完整文本截出，因此界面显示的正是 Phase 2 显示的；从不给出 digest 或原始输出（它们留在 agent 令牌之后）。在只读事务中读取；一条 `SELECT … FROM repair_reviews JOIN repair_runs USING (run_id) WHERE repair_runs.project_id = ? AND source = 'agent'`，每个 `detail_json` 由 `_loads_object` 解析，因此一条损坏的行给出空文本而不是 500。
+
+#### 认证一览
+
+| 接口 | 保护方式 |
+| --- | --- |
+| `GET /repair/runs`、`GET /repair/runs/{id}`、评审 | agent 令牌（Phase 2） |
+| 登记、`/end`、sync、seal | dispatcher 令牌 |
+| 开关、带 `repair_enabled: true` 的建项目、评审细节 | owner code |
+| `GET /repair/settings`、所有现有接口 | 开放，与今天相同 |
 
 ---
 
