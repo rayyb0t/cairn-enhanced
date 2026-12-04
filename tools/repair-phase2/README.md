@@ -13,7 +13,11 @@ There are two ways to deploy it:
   Cairn directly on Linux without Docker, for example on Kali with Claude Code explore and reason
   workers signed in with your Claude account (local mode).
 - **Compose.** `docker compose -f docker-compose.yaml -f docker-compose.repair.yaml up -d --build`
-  starts the server, the dispatcher and the agent (`cairn-repair`). Follow the **Compose** parts.
+  starts the server, the dispatcher and the agent (`cairn-repair`). Follow the **Compose** parts. Once you
+  use Phase 3's `docker-compose.repair-apply.yaml`, add it, and any override of your own, after these two
+  files on every command in this runbook that names them: with these two alone, an `up`, even one that names
+  only `cairn-repair`, recreates the server and the dispatcher without it, which turns apply mode and the
+  owner code off and puts every hidden review text back into its issue (`tools/repair-phase3/README.md`).
 
 Run every command from the root of your checkout. The examples assume it is `~/cairn`, that is
 `/home/<you>/cairn`; replace `<you>` with your user name, or adjust the paths if your checkout is
@@ -687,6 +691,11 @@ restarting the dispatcher (step 4):
   docker compose -f docker-compose.yaml -f docker-compose.repair.yaml run --rm --no-deps --entrypoint rm cairn-repair /var/lib/cairn-repair/state/reviewer-pin.json
   docker compose -f docker-compose.yaml -f docker-compose.repair.yaml up -d cairn-repair
   ```
+
+  With Phase 3's `docker-compose.repair-apply.yaml` in use, add it as a third `-f` to both commands, and any
+  override of your own after it: with two files, this `up -d cairn-repair` recreates the server and the
+  dispatcher without it, which turns apply mode and the owner code off and puts every hidden review text back
+  into its issue (`tools/repair-phase3/README.md`).
 
   A non-root agent's pin is in its folder on the host instead, and the agent starts from your copy of
   the override: `sudo rm datas/repair-state/reviewer-pin.json`, then

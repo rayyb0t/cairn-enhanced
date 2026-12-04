@@ -1,0 +1,24 @@
+# Repair layer, Phase 3 (apply mode): the opt-in override. Use it on top of Phase 2's two files, never
+# instead of them, and after any override of your own (such as one that mounts a reviewer's CA file):
+#   docker compose -f docker-compose.yaml -f docker-compose.repair.yaml -f docker-compose.repair-apply.yaml up -d
+# docker-compose.yaml and docker-compose.repair.yaml are unchanged. Read tools/repair-phase3/README.md before
+# you use this file: it turns apply mode on on the server and the dispatcher, so one extension is granted to a
+# run the reviewer judges productive. Create ./secrets/owner-code.hash first (the runbook, Compose §2), or the
+# first up with this file makes the missing bind source a root-owned folder and the server fails to start.
+#
+# Turning apply mode off: set both …_APPLY values below to "0" and run up -d with all three files (the runbook,
+# §14.3). Do not delete the lines (an empty environment: is refused by config) and do not leave this file out
+# of an up (that also turns the owner code off and puts every hidden review text back into its issue).
+#
+# If you raise CAIRN_REPAIR_SLICE_SECONDS above 900 on cairn-server, add CAIRN_DISPATCH_REPAIR_MAX_SLICE_SECONDS
+# with the same value under cairn-dispatcher's environment below; otherwise every run stays on the forward path.
+services:
+  cairn-server:
+    environment:
+      CAIRN_REPAIR_APPLY: "1"
+      CAIRN_REPAIR_OWNER_CODE_HASH_FILE: /run/secrets/owner-code.hash
+    volumes:
+      - ./secrets/owner-code.hash:/run/secrets/owner-code.hash:ro
+  cairn-dispatcher:
+    environment:
+      CAIRN_DISPATCH_REPAIR_APPLY: "1"
