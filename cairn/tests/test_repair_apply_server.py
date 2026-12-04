@@ -77,6 +77,8 @@ from test_repair_server import (
     traced_sql,
 )
 from test_repair_server_auth import NOT_JSON
+from test_repair_server_existing import _Authorizations
+from test_repair_server_script import SCRIPT, Call
 from test_repair_server_support import (
     AGENT,
     AGENT_TOKEN,
@@ -96,11 +98,14 @@ from test_repair_server_support import (
     outcome_end,
     poll,
     post_review,
+    pre_existing_rows,
     put_run,
     records,
     repair_lines,
     review_body,
     run_body,
+    run_script,
+    script_clock,
     table,
     validation_locs,
 )
@@ -4194,3 +4199,475 @@ def test_shadow_mode_answers_equal_phase2(tmp_path: Path) -> None:
             assert all(row[width:] == list(RUN_VIEW_FIELDS.values()) for row in tree_table["rows"]), name
     assert len(base["databases"]["repair"]["repair_runs"]["rows"]) == 40
     shutil.rmtree(tmp_path / "base", ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- P3S5: the owner code on the switch and create
+
+# An obviously fake wrong code (24 to 256 characters from 0x21-0x7E), never the owner's.
+WRONG_CODE = "test-wrong-code-of-the-server-tests-0001"
+WRONG = {repair_owner.OWNER_HEADER: WRONG_CODE}
+CREATE_REPAIR = {"title": "t", "origin": "o", "goal": "g", "repair_enabled": True}
+# Create bodies that never ask for Repair, so the owner check is skipped: today's SQL (spec 7.8).
+PLAIN_BODIES = [
+    {"title": "a", "origin": "o", "goal": "g"},
+    {"title": "b", "origin": "o", "goal": "g", "repair_enabled": False},
+]
+
+
+def _plain_project(client: TestClient) -> str:
+    """A project created without Repair (no owner code needed, spec 4.4): its id."""
+    response = client.post("/projects", json={"title": "t", "origin": "o", "goal": "g"})
+    assert response.status_code == 201, response.text
+    return response.json()["project"]["id"]
+
+
+def _repair_on(project_id: str) -> bool:
+    return bool(table("projects", "WHERE id = ?", (project_id,))[0]["repair_enabled"])
+
+
+# A subprocess that records, with a SQLite authorizer (as SV43 does), the SQL of a plain create on the Phase 2 head,
+# so P3S5 can prove this tree's plain create runs exactly that SQL (spec 7.8). It imports only cairn, so it runs under
+# the base commit's cairn/src, which has no owner check on create.
+BASE_CREATE_TRACE = r"""
+import json, sqlite3, sys
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+import cairn
+from cairn.server import db
+from cairn.server.app import app
+
+database, out = sys.argv[1:3]
+events = []
+recording = [False]
+last = [""]
+_connect = sqlite3.connect
+
+
+class Conn(sqlite3.Connection):
+    def execute(self, sql, *a):
+        last[0] = sql
+        return super().execute(sql, *a)
+
+    def authorize(self, action, arg1, arg2, *rest):
+        if recording[0]:
+            events.append([last[0], action, arg1, arg2])
+        return sqlite3.SQLITE_OK
+
+
+def connect(*a, **k):
+    conn = _connect(*a, factory=Conn, **k)
+    conn.set_authorizer(conn.authorize)
+    return conn
+
+
+db.configure(Path(database))
+sqlite3.connect = connect
+bodies = [
+    {"title": "a", "origin": "o", "goal": "g"},
+    {"title": "b", "origin": "o", "goal": "g", "repair_enabled": False},
+]
+answers = []
+with TestClient(app) as client:
+    for body in bodies:
+        recording[0] = True
+        response = client.post("/projects", json=body)
+        recording[0] = False
+        answers.append(response.status_code)
+Path(out).write_text(
+    json.dumps({"cairn": cairn.__file__, "events": events, "answers": answers}), encoding="utf-8"
+)
+"""
+
+
+def _trace_here(monkeypatch: pytest.MonkeyPatch, client: TestClient, bodies: list[dict[str, Any]]) -> tuple[list, list]:
+    """The SQL authorizer events (as SV43 records them, without the call index) and the statuses of each body's create
+    on this tree, the server in apply mode with the owner code configured.
+    """
+    authz = _Authorizations()
+    authz.install(monkeypatch)
+    statuses = []
+    for index, body in enumerate(bodies):
+        authz.call = index
+        statuses.append(client.post("/projects", json=body).status_code)
+        authz.call = None
+    return [list(event[1:]) for event in authz.events], statuses
+
+
+def _switch_directions(tmp_path: Path) -> None:
+    # Both directions of the switch, in apply mode with a code configured: 401 without the header and no write; 401 for
+    # a wrong code and no write; 200 for the code, the column moved (spec 7.7; P3M15).
+    with phase3_server(tmp_path, "apply") as client:
+        project_id = _plain_project(client)
+        path = f"/projects/{project_id}/repair"
+        for enabled in (True, False, True):
+            before = _repair_on(project_id)
+            missing = client.put(path, json={"enabled": enabled})
+            assert (missing.status_code, missing.json()) == (401, {"detail": repair_owner.CODE_REQUIRED})
+            wrong = client.put(path, json={"enabled": enabled}, headers={repair_owner.OWNER_HEADER: WRONG_CODE})
+            assert (wrong.status_code, wrong.json()) == (401, {"detail": repair_owner.CODE_NOT_ACCEPTED})
+            assert _repair_on(project_id) == before  # a refused switch writes nothing
+            accepted = client.put(path, json={"enabled": enabled}, headers=OWNER)
+            assert (accepted.status_code, accepted.json()["repair_enabled"]) == (200, enabled)
+            assert _repair_on(project_id) is enabled
+
+
+def _create_row(tmp_path: Path) -> None:
+    # Create with repair_enabled true: refused writes no row (counts before and after); the code writes it (P3M16).
+    with phase3_server(tmp_path, "apply") as client:
+        for headers, detail in (({}, repair_owner.CODE_REQUIRED), (WRONG, repair_owner.CODE_NOT_ACCEPTED)):
+            before = len(table("projects"))
+            refused = client.post("/projects", json=CREATE_REPAIR, headers=headers)
+            assert (refused.status_code, refused.json()) == (401, {"detail": detail})
+            assert len(table("projects")) == before  # no row
+        before = len(table("projects"))
+        created = client.post("/projects", json=CREATE_REPAIR, headers=OWNER)
+        assert (created.status_code, created.json()["project"]["repair_enabled"]) == (201, True)
+        assert len(table("projects")) == before + 1
+        assert _repair_on(created.json()["project"]["id"]) is True
+
+
+def _no_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The owner check is create_project's first statement, before `with get_conn()`, so a refused create opens no
+    # connection and never holds the write lock (spec 7.8; P3M42: the check inside get_conn would open one first).
+    import cairn.server.routers.projects as projects_router
+
+    db.configure(tmp_path / "cairn.db")
+    configure_settings("apply")
+    entered: list[bool] = []
+
+    def failing_get_conn(*args: Any, **kwargs: Any) -> Any:
+        entered.append(True)
+        raise AssertionError("get_conn entered before the owner check returned")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        monkeypatch.setattr(projects_router, "get_conn", failing_get_conn)
+        for headers, detail in (({}, repair_owner.CODE_REQUIRED), (WRONG, repair_owner.CODE_NOT_ACCEPTED)):
+            refused = client.post("/projects", json=CREATE_REPAIR, headers=headers)
+            assert refused.status_code == 401, refused.text  # P3M42 would open the connection, then 500
+            assert refused.json() == {"detail": detail}
+        assert entered == []  # no connection opened before a refused create's owner check returned
+
+
+def _plain_sql(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A create without repair_enabled, or with false, runs exactly the Phase 2 head's SQL: its owner check is skipped,
+    # so the authorizer trace equals the base commit's, recorded in a subprocess under its cairn/src (P3M58, P3M16).
+    base_src = _base_tree(tmp_path / "base")
+    db.configure(tmp_path / "cairn.db")
+    configure_settings("apply")
+    with TestClient(app) as client:
+        tree_events, tree_statuses = _trace_here(monkeypatch, client, PLAIN_BODIES)
+    assert tree_statuses == [201, 201]
+
+    script = tmp_path / "base_create_trace.py"
+    script.write_text(BASE_CREATE_TRACE, encoding="utf-8")
+    out = tmp_path / "base_create_trace.json"
+    home = tmp_path / "home-base-trace"
+    home.mkdir()
+    env = {name: value for name, value in os.environ.items() if not name.startswith(("CAIRN_", "PYTHON"))}
+    env.update({"PYTHONPATH": str(base_src), "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(home), "TZ": "UTC"})
+    result = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "base.db"), str(out)],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert Path(report["cairn"]).resolve().is_relative_to(base_src.resolve()), report["cairn"]
+    assert report["answers"] == [201, 201]
+    assert tree_events == report["events"]  # the plain create runs the Phase 2 head's SQL, event for event
+    assert tree_events, "the authorizer recorded nothing"
+    shutil.rmtree(tmp_path / "base", ignore_errors=True)
+
+
+def _sv43_create(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # SV43's create with the switch on, sent here with a code: 401 and no SQL without the header; with the code, 201
+    # and exactly SV43's one write of the switch, and no write of a repair table (spec 2.1 I1, 7.8).
+    with phase3_server(tmp_path, "apply") as client:
+        authz = _Authorizations()
+        authz.install(monkeypatch)
+        authz.call = 0
+        refused = client.post("/projects", json=CREATE_REPAIR)
+        authz.call = None
+        assert (refused.status_code, refused.json()) == (401, {"detail": repair_owner.CODE_REQUIRED})
+        assert [event for event in authz.events if event[0] == 0] == []  # a refused create runs no SQL
+        authz.events.clear()
+        authz.call = 1
+        created = client.post("/projects", json=CREATE_REPAIR, headers=OWNER)
+        authz.call = None
+        assert created.status_code == 201, created.text
+        writes = [
+            event[1]
+            for event in authz.events
+            if event[2] == sqlite3.SQLITE_UPDATE and (event[3], event[4]) == ("projects", "repair_enabled")
+        ]
+        assert writes == ["UPDATE projects SET repair_enabled = 1 WHERE id = ?"]  # SV43's one write
+        assert not [
+            event
+            for event in authz.events
+            if event[2] in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE)
+            and event[3] in ("repair_runs", "repair_reviews")
+        ]
+
+
+def _sv44_dropped(tmp_path: Path) -> None:
+    # SV44's database, its repair tables dropped: the owner check reads no table, so create-with-Repair answers 201
+    # with the code and the switch-off 200, and each is refused 401 without it (spec 2.1 I1, 4.4).
+    db.configure(tmp_path / "cairn.db")
+    with db.get_conn() as conn:
+        conn.execute("DROP TABLE repair_reviews")
+        conn.execute("DROP TABLE repair_runs")
+    configure_settings("apply")
+    with TestClient(app) as client:
+        assert client.post("/projects", json=CREATE_REPAIR).status_code == 401
+        created = client.post("/projects", json=CREATE_REPAIR, headers=OWNER)
+        assert created.status_code == 201, created.text
+        project_id = created.json()["project"]["id"]
+        assert client.put(f"/projects/{project_id}/repair", json={"enabled": False}).status_code == 401
+        assert client.put(f"/projects/{project_id}/repair", json={"enabled": False}, headers=OWNER).status_code == 200
+    with closing(sqlite3.connect(str(tmp_path / "cairn.db"))) as conn:
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert not {"repair_runs", "repair_reviews"} & names  # still dropped: the owner check made no table
+
+
+def _sv8_export(tmp_path: Path) -> None:
+    # SV8's export invariant with the owner code on the switch (spec 2.1 I1): the YAML and timeline export is unchanged
+    # after the switch is turned on with the code and a run follows it.
+    with phase3_server(tmp_path, "apply") as client:
+        response = client.post(
+            "/projects", json={"title": "export", "origin": "o", "goal": "g", "bootstrap_enabled": False}
+        )
+        assert response.status_code == 201, response.text
+        project_id = response.json()["project"]["id"]
+        for number in (1, 2):
+            created = client.post(
+                f"/projects/{project_id}/intents",
+                json={"from": ["origin"], "description": f"d{number}", "creator": "reasoner", "worker": None},
+            )
+            assert created.status_code == 201, created.text
+
+        claims = (("i001", "w1"), ("i002", "w2"))
+        for intent_id, worker in claims:  # the intents claimed before the baseline export, as in SV8
+            heartbeat(client, project_id, intent_id, worker)
+
+        def export() -> tuple[bytes, bytes]:
+            yaml_answer = client.get(f"/projects/{project_id}/export", params={"format": "yaml"})
+            timeline = client.get(f"/projects/{project_id}/export", params={"format": "timeline"})
+            assert yaml_answer.status_code == timeline.status_code == 200
+            return yaml_answer.content, timeline.content
+
+        before = export()
+        # The switch, which set_switch sends without a header: 401 without the code, 200 with it.
+        assert client.put(f"/projects/{project_id}/repair", json={"enabled": True}).status_code == 401
+        assert client.put(f"/projects/{project_id}/repair", json={"enabled": True}, headers=OWNER).status_code == 200
+        # The runs that follow it, as in SV8: the repair layer is invisible to the export.
+        register(client, "run-0001", wrapper_body(project_id, "i001", "w1"))
+        register(client, "run-0002", wrapper_body(project_id, "i002", "w2"))
+        assert export() == before
+
+
+# P3S5
+@pytest.mark.parametrize("part", ["switch", "create_row", "no_lock", "plain_sql", "sv43", "sv44", "sv8"])
+def test_owner_code_on_the_switch_and_on_create(part: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if part == "switch":
+        _switch_directions(tmp_path)
+    elif part == "create_row":
+        _create_row(tmp_path)
+    elif part == "no_lock":
+        _no_lock(tmp_path, monkeypatch)
+    elif part == "plain_sql":
+        _plain_sql(tmp_path, monkeypatch)
+    elif part == "sv43":
+        _sv43_create(tmp_path, monkeypatch)
+    elif part == "sv44":
+        _sv44_dropped(tmp_path)
+    else:
+        _sv8_export(tmp_path)
+
+
+# --------------------------------------------------------------------------- P3S23: existing endpoints unchanged in apply mode
+
+# The differential's base commit (pre-repair), as its own test names it; skipped when the checkout lacks it.
+DIFFERENTIAL = REPO / "tools" / "repair-phase2" / "switch_off_differential.py"
+DIFFERENTIAL_BASE_REV = "279d2df"
+# A launcher used as the differential's --python: it adds apply mode and the owner code, which the base's children
+# ignore and this tree's children apply, then execs the real interpreter (spec 17 P3S23 a). Its hash line is
+# single-quoted, so the $ in it stays literal.
+LAUNCHER_TEMPLATE = (
+    "#!/bin/sh\n"
+    "export CAIRN_REPAIR_AGENT_TOKEN='{agent}'\n"
+    "export CAIRN_REPAIR_DISPATCHER_TOKEN='{dispatcher}'\n"
+    "export CAIRN_REPAIR_APPLY=1\n"
+    "export CAIRN_REPAIR_OWNER_CODE_HASH='{hash_line}'\n"
+    "exec '{python}' \"$@\"\n"
+)
+# A snippet that starts this tree's app with its lifespan and reports GET /repair/settings, run through the launcher
+# to prove it activates apply mode before the tool is trusted (spec 17 P3S23 a).
+PRECHECK_SNIPPET = (
+    "import json, sys\n"
+    "from pathlib import Path\n"
+    "from cairn.server import db\n"
+    "db.DEFAULT_DB = Path(sys.argv[1])\n"
+    "from fastapi.testclient import TestClient\n"
+    "from cairn.server.app import app\n"
+    "with TestClient(app) as client:\n"
+    "    body = client.get('/repair/settings').json()\n"
+    "print(json.dumps({k: body[k] for k in ('shadow', 'apply_blocked_by', 'owner_code', 'roles_configured')}))\n"
+)
+
+
+def _require_commit(rev: str) -> None:
+    if shutil.which("git") is None:
+        pytest.skip(f"no git to take the base commit {rev} with")
+    found = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    )
+    if found.returncode != 0:
+        pytest.skip(f"the differential's base commit {rev} is not in this checkout")
+
+
+def _child_env(src: Path, home: Path) -> dict[str, str]:
+    """The environment the differential builds for its children (switch_off_differential.py:453-461): the repair
+    variables removed, the tree's src on PYTHONPATH.
+    """
+    env = {name: value for name, value in os.environ.items() if not name.startswith("CAIRN_REPAIR_")}
+    env.update({"PYTHONPATH": str(src), "PYTHONDONTWRITEBYTECODE": "1", "TZ": "UTC", "HOME": str(home)})
+    return env
+
+
+def _differential(tmp_path: Path) -> None:
+    if not DIFFERENTIAL.exists():
+        pytest.skip("switch_off_differential.py is not in this checkout")
+    _require_commit(DIFFERENTIAL_BASE_REV)
+    launcher = tmp_path / "apply_launcher.sh"
+    launcher.write_text(
+        LAUNCHER_TEMPLATE.format(
+            agent=AGENT_TOKEN, dispatcher=DISPATCHER_TOKEN, hash_line=OWNER_HASH_LINE, python=sys.executable
+        ),
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+
+    # The launcher takes effect: run through it, this tree's app serves apply mode with the code ready.
+    snippet = tmp_path / "precheck.py"
+    snippet.write_text(PRECHECK_SNIPPET, encoding="utf-8")
+    home = tmp_path / "home-precheck"
+    home.mkdir()
+    precheck = subprocess.run(
+        [str(launcher), str(snippet), str(tmp_path / "precheck.db")],
+        env=_child_env(REPO / "cairn" / "src", home),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert precheck.returncode == 0, precheck.stderr[-4000:]
+    reported = json.loads(precheck.stdout.strip().splitlines()[-1])
+    assert reported == {
+        "shadow": False,
+        "apply_blocked_by": None,
+        "owner_code": "ready",
+        "roles_configured": {"agent": True, "dispatcher": True},
+    }
+
+    # Phase 2's tool, unchanged, with the launcher: this tree in apply mode against the base is still identical (P3M58).
+    env = {name: value for name, value in os.environ.items() if not name.startswith("CAIRN_REPAIR_")}
+    result = subprocess.run(
+        [sys.executable, str(DIFFERENTIAL), "--python", str(launcher)],
+        env=env,
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout[-4000:] + "\n" + result.stderr[-4000:]
+    assert "result: IDENTICAL" in result.stdout, result.stdout
+
+
+def _agent_poll_and_refused_register(client: TestClient) -> None:
+    """SV46's between-call repair activity (test_repair_server_existing.py:575-582): the agent polls and a register is
+    refused, so the repair side is live during the apply-mode replay without touching a pre-existing table.
+    """
+    listed = client.get("/repair/runs", headers=AGENT)
+    assert (listed.status_code, listed.json()["runs"]) == (200, [])
+    refused = client.put("/repair/runs/run-0001", json=run_body("proj_001", "i002", "w1"), headers=DISPATCHER)
+    assert refused.status_code >= 400
+
+
+def _replay_script_here(
+    folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    apply_mode: bool,
+    between: Any = None,
+) -> tuple[list, dict, list]:
+    """Replay the existing-endpoint script on this tree, in Phase 2's state or in apply mode with the owner code, with
+    SV43's authorizer installed. Returns the answers, the pre-existing rows and the authorizer events of each call.
+    """
+    folder.mkdir()
+    path = folder / "cairn.db"
+    authz = _Authorizations()
+    with monkeypatch.context() as mp:
+        mp.setattr(db, "_db_path", None)
+        db.configure(path)
+        repair.reset_memory()
+        repair_auth.reset()
+        if apply_mode:
+            repair_auth.configure_tokens(AGENT_TOKEN, DISPATCHER_TOKEN)
+            repair_settings.configure(apply=True, owner_code_hash=OWNER_HASH_LINE)
+        clock = script_clock(mp)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            if apply_mode:
+                settings = client.get("/repair/settings").json()
+                assert (settings["shadow"], settings["apply_blocked_by"], settings["owner_code"]) == (
+                    False,
+                    None,
+                    "ready",
+                )
+            authz.install(mp)
+
+            def before(index: int, call: Any) -> None:
+                authz.call = index
+
+            def after(index: int, call: Any) -> None:
+                authz.call = None
+                if between is not None:
+                    between(client)
+
+            answers = run_script(client, clock, before=before, after=after)
+            rows = pre_existing_rows(path)
+        repair.reset_memory()
+        repair_auth.reset()
+    return answers, rows, authz.events
+
+
+def _script_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The existing-endpoint script replayed twice on this tree, as SV46 does: in Phase 2's state, then in apply mode
+    # with the owner code and SV46's repair activity between the calls. Every answer, every pre-existing row and every
+    # authorizer event of each script call is equal, so apply mode and the code change no existing endpoint (P3M58).
+    phase2_answers, phase2_rows, phase2_events = _replay_script_here(tmp_path / "phase2", monkeypatch, apply_mode=False)
+    apply_answers, apply_rows, apply_events = _replay_script_here(
+        tmp_path / "apply", monkeypatch, apply_mode=True, between=_agent_poll_and_refused_register
+    )
+    calls = sum(1 for step in SCRIPT if isinstance(step, Call))
+    assert len(phase2_answers) == calls and apply_answers == phase2_answers
+    assert apply_rows == phase2_rows
+    assert apply_events == phase2_events
+    assert phase2_events, "the authorizer recorded nothing"
+
+
+# P3S23
+@pytest.mark.parametrize("part", ["differential", "script"])
+def test_existing_endpoints_unchanged_in_apply_mode(part: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if part == "differential":
+        _differential(tmp_path)
+    else:
+        _script_replay(tmp_path, monkeypatch)

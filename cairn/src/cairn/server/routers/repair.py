@@ -714,10 +714,19 @@ def _review_refusal(
     return None
 
 
-# --------------------------------------------------------------------------- the switch and the settings (open)
+# --------------------------------------------------------------------------- the switch, the review details and the settings
 
 
-@router.put("/projects/{project_id}/repair", response_model=ProjectMeta)
+def _owner_for_switch(request: Request) -> None:
+    """The owner check of the Repair switch (spec 4.4, 7.7): a `def` dependency, so FastAPI runs it, and the slow check
+    it may make, in its threadpool, never on the event loop. Not registered with repair_auth, so RepairRoute's async
+    pre-check never calls it. With no owner code configured the switch is open, as in Phase 2; with one it is checked
+    first, before the body is used and before the transaction opens, so a refused request writes nothing.
+    """
+    repair_owner.require_owner(request, "projects.repair")
+
+
+@router.put("/projects/{project_id}/repair", response_model=ProjectMeta, dependencies=[Depends(_owner_for_switch)])
 def put_project_repair(project_id: str, body: UpdateProjectRepairRequest, request: Request) -> ProjectMeta:
     """Turn the project's Repair switch on or off, in any project status. Writes, and logs at WARNING, only a change;
     registered runs go on and end normally.

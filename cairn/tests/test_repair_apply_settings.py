@@ -915,8 +915,62 @@ def _details_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         client.close()
 
 
+def _switch_create_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The Repair switch (both directions) and create-with-Repair answer by the owner code's state, as the server read
+    # it at its start (spec 4.4, 7.7, 7.8; build step 5): open in Phase 2 with no code; 503 while unusable, a variable
+    # present with an empty value of either kind beside a good one among them (P3M63); with a ready code, 401 without
+    # it and Phase 2's success with it. A create without repair_enabled, or with false, is open in every state (its
+    # SQL is today's, checked by P3S5's authorizer trace).
+    good = write(tmp_path / "owner-code.hash", OWNER_HASH_LINE + "\n")
+    unusable = refused(503, repair_owner.CODE_UNUSABLE)
+    required = refused(401, repair_owner.CODE_REQUIRED)
+    repair_body = {"title": "t", "origin": "start", "goal": "finish", "repair_enabled": True}
+    plain_bodies = (
+        {"title": "t", "origin": "start", "goal": "finish"},
+        {"title": "t", "origin": "start", "goal": "finish", "repair_enabled": False},
+    )
+    cases: list[tuple[dict[str, str], str]] = [
+        ({}, "not_configured"),
+        ({HASH_FILE: ""}, "unusable"),
+        ({HASH: ""}, "unusable"),
+        ({HASH_FILE: "", HASH: OWNER_HASH_LINE}, "unusable"),
+        ({HASH: " \t", HASH_FILE: str(good)}, "unusable"),
+        ({HASH_FILE: str(tmp_path / "missing.hash")}, "unusable"),
+        ({HASH: "not-a-hash-line"}, "unusable"),
+        ({HASH_FILE: str(good)}, "ready"),
+        ({HASH: OWNER_HASH_LINE}, "ready"),
+    ]
+    for index, (environment, expected_state) in enumerate(cases):
+        with started(tmp_path, monkeypatch, {**TOKENS, APPLY: "1", **environment}, name=f"sc-{index}") as client:
+            assert repair_owner.state() == expected_state, environment
+            if expected_state == "unusable":
+                assert repair_settings.current().apply_blocked_by == "owner_code_unusable", environment
+            switch = f"/projects/{plain_project(client)}/repair"
+            if expected_state == "not_configured":
+                for enabled in (True, False):  # open, as in Phase 2: no code, either direction
+                    response = client.put(switch, json={"enabled": enabled})
+                    assert (response.status_code, response.json()["repair_enabled"]) == (200, enabled), environment
+                assert client.post("/projects", json=repair_body).status_code == 201, environment
+            elif expected_state == "unusable":
+                for headers in ({}, {OWNER_HEADER: OWNER_CODE}):  # 503, whatever the request carries
+                    assert answer(client.put(switch, json={"enabled": False}, headers=headers)) == unusable, environment
+                    assert answer(client.post("/projects", json=repair_body, headers=headers)) == unusable, environment
+            else:  # ready: 401 without the code, Phase 2's success with it
+                for enabled in (True, False):
+                    assert answer(client.put(switch, json={"enabled": enabled})) == required, environment
+                    response = client.put(switch, json={"enabled": enabled}, headers={OWNER_HEADER: OWNER_CODE})
+                    assert (response.status_code, response.json()["repair_enabled"]) == (200, enabled), environment
+                assert answer(client.post("/projects", json=repair_body)) == required, environment
+                created = client.post("/projects", json=repair_body, headers={OWNER_HEADER: OWNER_CODE})
+                assert (created.status_code, created.json()["project"]["repair_enabled"]) == (201, True), environment
+            for body in plain_bodies:  # a create without Repair is open in every state
+                assert client.post("/projects", json=body).status_code == 201, (environment, body)
+
+
 # P3S3
-@pytest.mark.parametrize("part", ["states", "malformed", "report", "lifespan_off", "reset_memory", "details_route"])
+@pytest.mark.parametrize(
+    "part", ["states", "malformed", "report", "lifespan_off", "reset_memory", "details_route", "switch_create"]
+)
 def test_owner_code_configuration(
     part: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -930,8 +984,10 @@ def test_owner_code_configuration(
         _owner_lifespan_off(tmp_path, monkeypatch)
     elif part == "reset_memory":
         _owner_reset_memory(monkeypatch, caplog)
-    else:
+    elif part == "details_route":
         _details_states(tmp_path, monkeypatch)
+    else:
+        _switch_create_states(tmp_path, monkeypatch)
 
 
 # --------------------------------------------------------------------------- P3S4: the check (spec 4.2)
@@ -1142,11 +1198,23 @@ def _refusal_line(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixt
         assert isinstance(record.args, tuple) and len(record.args) == 4
 
 
-def _threadpool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The details route's check runs in FastAPI's threadpool, never on the event loop (a `def` dependency): while a
-    # slow check of that route is held, a GET /projects is answered at once (P3M13).
+def _threadpool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, through: str = "details") -> None:
+    # The owner check runs in FastAPI's threadpool, never on the event loop (a `def` dependency or a `def` route), and
+    # never in RepairRoute's async pre-check: while a slow check of the details route (build step 4) or the switch
+    # (build step 5, which RepairRoute serves too) is held, a GET /projects is answered at once (P3M13).
     with started(tmp_path, monkeypatch, {**TOKENS, HASH: OWNER_HASH_LINE}, name="threadpool") as client:
-        path = details_path(plain_project(client))
+        project_id = plain_project(client)
+        if through == "details":
+            path = details_path(project_id)
+
+            def slow_request() -> httpx.Response:
+                return client.get(path, headers={OWNER_HEADER: unseen_code()})
+        else:
+            switch = f"/projects/{project_id}/repair"
+
+            def slow_request() -> httpx.Response:
+                return client.put(switch, json={"enabled": False}, headers={OWNER_HEADER: unseen_code()})
+
         entered, release, done = threading.Event(), threading.Event(), threading.Event()
         real = repair_owner._pbkdf2_hmac
 
@@ -1166,9 +1234,7 @@ def _threadpool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 latencies.append((time.monotonic() - started_at, response.status_code))
             done.set()
 
-        slow_thread = threading.Thread(
-            target=lambda: slow.append(client.get(path, headers={OWNER_HEADER: unseen_code()}))
-        )
+        slow_thread = threading.Thread(target=lambda: slow.append(slow_request()))
         fast_thread = threading.Thread(target=projects)
         slow_thread.start()
         try:
@@ -1183,7 +1249,61 @@ def _threadpool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert answered, f"GET /projects waited for the slow check: {latencies}"
         assert {status for _elapsed, status in latencies} == {200}
         assert min(elapsed for elapsed, _status in latencies) < 0.05, latencies
+        # The wrong code is refused the same way on each route.
         assert [answer(response) for response in slow] == [refused(401, "Owner code not accepted")]
+
+
+def _actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    # The check's answers on the real Repair switch and the real create-with-Repair, which RepairRoute serves (build
+    # step 5): proving the owner dependency is wired onto them, not only onto the stand-in OWNER_APP. ok, missing,
+    # wrong, busy and unusable, with the refusal line for a wrong code named by each endpoint's fixed name and a
+    # missing header adding none (P3M49).
+    caplog.set_level(logging.DEBUG, logger=REPAIR_LOGGER)
+    monotonic = Monotonic()
+    monkeypatch.setattr(repair_owner, "_monotonic", monotonic)
+    repair_body = {"title": "t", "origin": "s", "goal": "g", "repair_enabled": True}
+    line = "repair owner code refused endpoint={} reason={} count={} client=-"
+    with started(tmp_path, monkeypatch, {**TOKENS, APPLY: "1", HASH: OWNER_HASH_LINE}, name="actions") as client:
+        assert repair_owner.state() == "ready"
+        switch = f"/projects/{plain_project(client)}/repair"
+        # ok: the code passes on the switch and on create-with-Repair.
+        assert client.put(switch, json={"enabled": True}, headers={OWNER_HEADER: OWNER_CODE}).status_code == 200
+        created = client.post("/projects", json=repair_body, headers={OWNER_HEADER: OWNER_CODE})
+        assert (created.status_code, created.json()["project"]["repair_enabled"]) == (201, True)
+        caplog.clear()  # forget the start-up lines and the two successful switch lines
+        # missing: 401, neither counted nor logged (P3M49).
+        assert answer(client.put(switch, json={"enabled": False})) == refused(401, repair_owner.CODE_REQUIRED)
+        assert answer(client.post("/projects", json=repair_body)) == refused(401, repair_owner.CODE_REQUIRED)
+        assert lines(caplog) == []
+        # wrong: 401 and the refusal line, named by the endpoint's fixed name.
+        assert answer(client.put(switch, json={"enabled": True}, headers={OWNER_HEADER: OTHER_CODE})) == refused(
+            401, repair_owner.CODE_NOT_ACCEPTED
+        )
+        assert lines(caplog) == [(logging.WARNING, line.format("projects.repair", "wrong", 1))]
+        monotonic.now += 60
+        assert answer(client.post("/projects", json=repair_body, headers={OWNER_HEADER: OTHER_CODE})) == refused(
+            401, repair_owner.CODE_NOT_ACCEPTED
+        )
+        assert lines(caplog)[1:] == [(logging.WARNING, line.format("projects.create", "wrong", 1))]
+        # busy: a second slow check while one runs, on each endpoint (429).
+        monotonic.now += 60
+        with slow_check_running(monkeypatch):
+            assert answer(client.put(switch, json={"enabled": True}, headers={OWNER_HEADER: unseen_code()})) == refused(
+                429, repair_owner.CHECK_BUSY
+            )
+            assert answer(client.post("/projects", json=repair_body, headers={OWNER_HEADER: unseen_code()})) == refused(
+                429, repair_owner.CHECK_BUSY
+            )
+    # unusable: 503 on both, whatever the request carries.
+    with started(tmp_path, monkeypatch, {**TOKENS, HASH: "not-a-hash-line"}, name="actions-unusable") as client:
+        switch = f"/projects/{plain_project(client)}/repair"
+        for headers in ({}, {OWNER_HEADER: OWNER_CODE}):
+            assert answer(client.put(switch, json={"enabled": False}, headers=headers)) == refused(
+                503, repair_owner.CODE_UNUSABLE
+            )
+            assert answer(client.post("/projects", json=repair_body, headers=headers)) == refused(
+                503, repair_owner.CODE_UNUSABLE
+            )
 
 
 def _details_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
@@ -1246,7 +1366,19 @@ def _details_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pyte
 
 # P3S4
 @pytest.mark.parametrize(
-    "part", ["results", "busy", "remembered", "wrong_codes", "no_leak", "refusal_line", "threadpool", "details_route"]
+    "part",
+    [
+        "results",
+        "busy",
+        "remembered",
+        "wrong_codes",
+        "no_leak",
+        "refusal_line",
+        "threadpool",
+        "details_route",
+        "actions",
+        "threadpool_switch",
+    ],
 )
 def test_owner_code_check(
     part: str,
@@ -1269,8 +1401,12 @@ def test_owner_code_check(
         _refusal_line(monkeypatch, caplog)
     elif part == "threadpool":
         _threadpool(tmp_path, monkeypatch)
-    else:
+    elif part == "details_route":
         _details_route(tmp_path, monkeypatch, caplog)
+    elif part == "actions":
+        _actions(tmp_path, monkeypatch, caplog)
+    else:
+        _threadpool(tmp_path, monkeypatch, through="switch")
 
 
 # --------------------------------------------------------------------------- P3S24: the start-up lines (spec 13)
@@ -1300,11 +1436,17 @@ def _get(port: int, path: str) -> tuple[int, Any]:
 
 
 def cairn_serve(
-    tmp_path: Path, name: str, variables: Mapping[str, str], shell: str | None = None, database: str | None = None
+    tmp_path: Path,
+    name: str,
+    variables: Mapping[str, str],
+    shell: str | None = None,
+    database: str | None = None,
+    caller: Callable[[int], None] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Run `cairn serve` in a subprocess of its own, with a temporary HOME and database (`database`, or one of its
-    own), no repair variable but `variables`, and `shell` in front of the command if given; GET /repair/settings,
-    interrupt it, and return its stderr lines and that answer.
+    own), no repair variable but `variables`, and `shell` in front of the command if given; GET /repair/settings, run
+    `caller(port)` if given (requests to the running server, such as the switch's refusals), interrupt it, and return
+    its stderr lines and that answer.
     """
     home = tmp_path / f"home-{name}"
     home.mkdir()
@@ -1334,6 +1476,8 @@ def cairn_serve(
             time.sleep(0.1)
         status, settings = _get(port, "/repair/settings")
         assert status == 200
+        if caller is not None:
+            caller(port)
     finally:
         process.send_signal(signal.SIGINT)
         try:
@@ -1382,6 +1526,36 @@ def phase2_review_database(path: Path, monkeypatch: pytest.MonkeyPatch, *, mark:
 def issue_detail(path: Path, issue_id: int) -> dict[str, Any]:
     with closing(sqlite3.connect(path)) as conn:
         return json.loads(conn.execute("SELECT detail_json FROM intent_issues WHERE id = ?", (issue_id,)).fetchone()[0])
+
+
+def _switch_refusal_calls(port: int) -> None:
+    """A wrong code to the Repair switch of a running `cairn serve`, then wrong codes and two slow checks at once
+    (build step 5, P3S24). The first wrong code writes the refusal line (count=1); the rest are counted, not logged
+    within 60 s, so exactly one line stays. The owner check refuses before the project is looked up, so any id reaches
+    it.
+    """
+    body = json.dumps({"enabled": False}).encode("utf-8")
+
+    def put(code: str) -> int:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            connection.request(
+                "PUT", "/projects/proj_0001/repair", body, {"Content-Type": "application/json", OWNER_HEADER: code}
+            )
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
+    assert put(OTHER_CODE) == 401  # the first wrong code: the line, count=1
+    statuses: list[int] = []
+    threads = [threading.Thread(target=lambda: statuses.append(put(unseen_code()))) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    # Each unseen code is wrong (its own slow check) or busy (another slow check held the slot); all counted, none
+    # logged within the 60 s.
+    assert statuses and set(statuses) <= {401, 429}, statuses
 
 
 START_UP_CASES = {
@@ -1435,6 +1609,16 @@ START_UP_CASES = {
         ["repair issue texts not restored error=IntegrityError"],
         {"roles_configured": NO_ROLES},
     ),
+    # A code configured (so the server hides a Phase 2 issue's texts at this start, its INFO line not shown), and a
+    # wrong code sent to the switch over HTTP: exactly one WARNING refusal line, `endpoint=projects.repair`, with the
+    # real client address 127.0.0.1 (build step 5, spec 7.7, 13). Apply is not requested and no token is set, so the
+    # server stays in shadow mode; the owner code guards the switch all the same (spec 4.4).
+    "switch_refusal": (
+        {HASH: OWNER_HASH_LINE},
+        None,
+        ["repair owner code refused endpoint=projects.repair reason=wrong count=1 client=127.0.0.1"],
+        {"owner_code": "ready", "roles_configured": NO_ROLES},
+    ),
 }
 
 
@@ -1480,13 +1664,23 @@ WITH_CODE_VARIABLES = {HASH: OWNER_HASH_LINE}
 @pytest.mark.parametrize("case", list(START_UP_CASES))
 def test_the_new_start_up_lines_under_cairn_serve(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     variables, shell, expected, changes = START_UP_CASES[case]
+    caller = None
+    issue_id = None
     if case == "apply_on":
         # The code's hash from a file this time, as the runbook installs it.
         variables = {**variables, HASH_FILE: str(write(tmp_path / "owner-code.hash", OWNER_HASH_LINE + "\n"))}
+    if case == "switch_refusal":
+        # A Phase 2 issue in the database; the code configured, so this start hides its texts (an INFO line that does
+        # not show). The caller sends the switch's wrong codes while the server runs.
+        issue_id = phase2_review_database(tmp_path / f"{case}.db", monkeypatch)
+        caller = _switch_refusal_calls
     earlier = _prepared(case, tmp_path, monkeypatch)
-    stderr, settings = cairn_serve(tmp_path, case, variables, shell)
+    stderr, settings = cairn_serve(tmp_path, case, variables, shell, caller=caller)
     if earlier or case in ("not_hidden", "not_restored"):
         _after(case, tmp_path, earlier)
+    if issue_id is not None:
+        detail = issue_detail(tmp_path / f"{case}.db", issue_id)
+        assert "reason" not in detail and detail["texts_hidden"] is True
     assert stderr, "uvicorn's own lines are missing"
     # Each line bare, as Python's last-resort handler prints a WARNING with no logging configured, each once, beside
     # uvicorn's lines and nothing else: no INFO line of spec 13 shows (apply mode's on line among them).

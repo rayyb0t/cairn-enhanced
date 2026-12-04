@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Request
 
+from cairn.server import repair_owner
 from cairn.server.db import get_conn
 from cairn.server.models import (
     CompleteRequest,
@@ -79,6 +80,8 @@ def list_projects():
 
 @router.post("/projects", response_model=ProjectDetail, status_code=201)
 def create_project(body: CreateProjectRequest, request: Request):
+    if body.repair_enabled:
+        repair_owner.require_owner(request, "projects.create")
     with get_conn() as conn:
         pid = next_project_id(conn)
         now = utcnow()
