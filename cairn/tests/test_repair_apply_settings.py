@@ -5,13 +5,15 @@ GET /repair/settings reports them, Phase 2's ten keys first, in Phase 2's order,
 effective ones, every one 0 in shadow mode. Until the lifespan reads them every accessor answers the defaults in shadow
 mode, so an app served with its lifespan off runs as Phase 2; settings a test configured are kept by the lifespan, and
 repair.reset_memory() forgets them. P3S3: the owner code's three states from its two variables; a variable present
-with an empty value is never read as absent. P3S4: the check, its two remembered sets, its busy lock, its answers and
-its refusal line, taken here by the `def` routes of a small test app (steps 4 and 5 put it on the details route, the
-switch and create). P3S24: the start-up lines under `cairn serve`, bare, with no value in them. P3S27: the command
-that makes a code, each case with the user and the container markers it sets, but the module case, which runs
-`python -m cairn.server.repair_owner new` with no patch, standard output and standard error on one pipe, and is refused
-wherever the suite runs: exit 2, one line, no code. Beside P3S27, an extra check of the same command line on two pipes,
-as the machine that runs the suite runs it.
+with an empty value is never read as absent; the owner's review details answer by that state (build step 4). P3S4: the
+check, its two remembered sets, its busy lock, its answers and its refusal line, taken by the `def` routes of a small
+test app and, from build step 4, by the review details route, whose check runs in the threadpool: a GET /projects is
+answered at once while a slow check of that route is held (build step 5 puts it on the switch and create). P3S24: the
+start-up lines under `cairn serve`, bare, with no value in them, the texts restored and the two failure lines of the
+start's pass over the issues among them (build step 4). P3S27: the command that makes a code, each case with the user
+and the container markers it sets, but the module case, which runs `python -m cairn.server.repair_owner new` with no
+patch, standard output and standard error on one pipe, and is refused wherever the suite runs: exit 2, one line, no
+code. Beside P3S27, an extra check of the same command line on two pipes, as the machine that runs the suite runs it.
 
 Every owner code here is an obviously fake one, never printed, and every hash file a test writes is in its own
 temporary folder, which pytest removes.
@@ -34,12 +36,14 @@ import select
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +51,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from test_repair_server import Clock, at, new_project
+from test_repair_server import OPENS, Clock, advance, at, heartbeat, new_project
 from test_repair_server_support import (
     AGENT_TOKEN,
     DISPATCHER_TOKEN,
@@ -56,6 +60,8 @@ from test_repair_server_support import (
     freeze_clock,
     poll,
     records,
+    register,
+    review,
     serve,
 )
 
@@ -557,7 +563,10 @@ def _configured_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: py
             "apply_requested": True,
             "owner_code": "ready",
         }
-    assert lines(caplog) == []
+    # No read logged a line; the only line is the start's pass over the issue texts with an owner code configured,
+    # which found none to hide (spec 8.2, build step 4).
+    assert lines(caplog) == [(logging.INFO, "repair issue texts hidden count=0")]
+    caplog.clear()
     # And the other way round: Phase 2's settings, configured as serve() does, are kept against an environment that
     # asks for apply mode with everything it needs.
     repair_auth.configure_tokens(AGENT_TOKEN, DISPATCHER_TOKEN)
@@ -850,8 +859,64 @@ def _owner_reset_memory(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptu
     ]
 
 
+def plain_project(client: TestClient) -> str:
+    """A project created without Repair, which no owner code protects (spec 4.4): the details route serves any one."""
+    response = client.post("/projects", json={"title": "t", "origin": "start", "goal": "finish"})
+    assert response.status_code == 201, response.text
+    return response.json()["project"]["id"]
+
+
+def details_path(project_id: str) -> str:
+    return f"/projects/{project_id}/repair/reviews"
+
+
+def _details_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The owner's review details (build step 4) answer by the owner code's state, as the server's start read it: 503
+    # without a code, as they exist only with one; 503 for an unusable code in each of its forms, a variable present
+    # with an empty value of either kind beside a good one among them (P3M63); with a ready code, the reviews with it
+    # and 401 without it.
+    good = write(tmp_path / "owner-code.hash", OWNER_HASH_LINE + "\n")
+    not_configured = refused(503, repair_owner.CODE_NOT_CONFIGURED)
+    unusable = refused(503, repair_owner.CODE_UNUSABLE)
+    cases: list[tuple[dict[str, str], str, tuple[int, Any], tuple[int, Any]]] = [
+        # (environment, state, the answer without the code, with it)
+        ({}, "not_configured", not_configured, not_configured),
+        ({HASH_FILE: ""}, "unusable", unusable, unusable),
+        ({HASH: ""}, "unusable", unusable, unusable),
+        ({HASH_FILE: "", HASH: OWNER_HASH_LINE}, "unusable", unusable, unusable),
+        ({HASH: " \t", HASH_FILE: str(good)}, "unusable", unusable, unusable),
+        ({HASH_FILE: str(tmp_path / "missing.hash")}, "unusable", unusable, unusable),
+        ({HASH: "not-a-hash-line"}, "unusable", unusable, unusable),
+        ({HASH_FILE: str(good)}, "ready", refused(401, repair_owner.CODE_REQUIRED), (200, {"reviews": []})),
+        ({HASH: OWNER_HASH_LINE}, "ready", refused(401, repair_owner.CODE_REQUIRED), (200, {"reviews": []})),
+    ]
+    for index, (environment, state, without, with_code) in enumerate(cases):
+        with started(tmp_path, monkeypatch, {**TOKENS, APPLY: "1", **environment}, name=f"details-{index}") as client:
+            assert repair_owner.state() == state, environment
+            blocked = {"not_configured": "owner_code_not_configured", "unusable": "owner_code_unusable"}.get(state)
+            assert repair_settings.current().apply_blocked_by == blocked, environment
+            path = details_path(plain_project(client))
+            assert answer(client.get(path)) == without, environment
+            assert answer(client.get(path, headers={OWNER_HEADER: OWNER_CODE})) == with_code, environment
+            if state == "ready":
+                # repair.reset_memory() forgets the state, as a restart does: no code until the next read.
+                repair.reset_memory()
+                assert answer(client.get(path, headers={OWNER_HEADER: OWNER_CODE})) == not_configured
+
+    # Before any read (the lifespan off), whatever the environment holds, the code is not configured.
+    monkeypatch.setenv(HASH, OWNER_HASH_LINE)
+    monkeypatch.setattr(db, "_db_path", None)
+    db.configure(tmp_path / "details-lifespan-off.db")
+    client = TestClient(app)  # its lifespan never runs
+    try:
+        path = details_path(plain_project(client))
+        assert answer(client.get(path, headers={OWNER_HEADER: OWNER_CODE})) == not_configured
+    finally:
+        client.close()
+
+
 # P3S3
-@pytest.mark.parametrize("part", ["states", "malformed", "report", "lifespan_off", "reset_memory"])
+@pytest.mark.parametrize("part", ["states", "malformed", "report", "lifespan_off", "reset_memory", "details_route"])
 def test_owner_code_configuration(
     part: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -863,8 +928,10 @@ def test_owner_code_configuration(
         _owner_report(tmp_path, monkeypatch)
     elif part == "lifespan_off":
         _owner_lifespan_off(tmp_path, monkeypatch)
-    else:
+    elif part == "reset_memory":
         _owner_reset_memory(monkeypatch, caplog)
+    else:
+        _details_states(tmp_path, monkeypatch)
 
 
 # --------------------------------------------------------------------------- P3S4: the check (spec 4.2)
@@ -1075,10 +1142,118 @@ def _refusal_line(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixt
         assert isinstance(record.args, tuple) and len(record.args) == 4
 
 
+def _threadpool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The details route's check runs in FastAPI's threadpool, never on the event loop (a `def` dependency): while a
+    # slow check of that route is held, a GET /projects is answered at once (P3M13).
+    with started(tmp_path, monkeypatch, {**TOKENS, HASH: OWNER_HASH_LINE}, name="threadpool") as client:
+        path = details_path(plain_project(client))
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        real = repair_owner._pbkdf2_hmac
+
+        def held(name: str, password: bytes, salt: bytes, iterations: int) -> bytes:
+            entered.set()
+            assert release.wait(30)
+            return real(name, password, salt, iterations)
+
+        monkeypatch.setattr(repair_owner, "_pbkdf2_hmac", held)
+        slow: list[httpx.Response] = []
+        latencies: list[tuple[float, int]] = []
+
+        def projects() -> None:
+            for _ in range(3):
+                started_at = time.monotonic()
+                response = client.get("/projects")
+                latencies.append((time.monotonic() - started_at, response.status_code))
+            done.set()
+
+        slow_thread = threading.Thread(
+            target=lambda: slow.append(client.get(path, headers={OWNER_HEADER: unseen_code()}))
+        )
+        fast_thread = threading.Thread(target=projects)
+        slow_thread.start()
+        try:
+            assert entered.wait(30), "the slow check never started"
+            fast_thread.start()
+            answered = done.wait(3)
+        finally:
+            release.set()
+            slow_thread.join(30)
+            if fast_thread.is_alive() or answered:
+                fast_thread.join(30)
+        assert answered, f"GET /projects waited for the slow check: {latencies}"
+        assert {status for _elapsed, status in latencies} == {200}
+        assert min(elapsed for elapsed, _status in latencies) < 0.05, latencies
+        assert [answer(response) for response in slow] == [refused(401, "Owner code not accepted")]
+
+
+def _details_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    # The check's answers on the details route (build step 4), with its refusal line and no code, hash or salt in an
+    # answer or a record.
+    caplog.set_level(logging.DEBUG)
+    calls = counting_pbkdf2(monkeypatch)
+    monotonic = Monotonic()
+    monkeypatch.setattr(repair_owner, "_monotonic", monotonic)
+    responses: list[httpx.Response] = []
+    with started(tmp_path, monkeypatch, {**TOKENS, HASH: OWNER_HASH_LINE}, name="details-route") as client:
+        path = details_path(plain_project(client))
+        caplog.clear()
+        # Right, then remembered: a later success costs no PBKDF2.
+        responses.append(client.get(path, headers={OWNER_HEADER: OWNER_CODE}))
+        assert answer(responses[-1]) == (200, {"reviews": []})
+        assert len(calls) == 1
+        for _ in range(3):
+            responses.append(client.get(path, headers={OWNER_HEADER: OWNER_CODE}))
+            assert answer(responses[-1]) == (200, {"reviews": []})
+        assert len(calls) == 1
+        # Missing: 401, neither counted nor logged.
+        responses.append(client.get(path))
+        assert answer(responses[-1]) == refused(401, "Owner code required")
+        assert lines(caplog) == []
+        # Wrong: 401 and the refusal line, which names the endpoint by its fixed name.
+        responses.append(client.get(path, headers={OWNER_HEADER: OTHER_CODE}))
+        assert answer(responses[-1]) == refused(401, "Owner code not accepted")
+        assert lines(caplog) == [
+            (logging.WARNING, "repair owner code refused endpoint=projects.reviews reason=wrong count=1 client=-")
+        ]
+        # Busy: a second slow check while one runs.
+        monotonic.now += 60
+        with slow_check_running(monkeypatch):
+            responses.append(client.get(path, headers={OWNER_HEADER: unseen_code()}))
+            assert answer(responses[-1]) == refused(429, "Owner code check busy, try again")
+        assert lines(caplog)[1:] == [
+            (logging.WARNING, "repair owner code refused endpoint=projects.reviews reason=busy count=1 client=-")
+        ]
+        # Header values of 300 characters, non-ASCII and empty: refused, and shown nowhere.
+        for value in ("A" * 300, "\u00e9".encode("latin-1") * 30, "", "x" * 24):
+            monotonic.now += 60
+            responses.append(client.get(path, headers={OWNER_HEADER: value}))  # type: ignore[dict-item]
+            assert answer(responses[-1]) == refused(401, "Owner code not accepted")
+    # Unusable: 503, whatever the request carries.
+    with started(tmp_path, monkeypatch, {**TOKENS, HASH: "not-a-hash-line"}, name="details-unusable") as client:
+        path = details_path(plain_project(client))
+        for headers in ({}, {OWNER_HEADER: OWNER_CODE}):
+            responses.append(client.get(path, headers=headers))
+            assert answer(responses[-1]) == refused(503, repair_owner.CODE_UNUSABLE)
+    secrets_shown = [OWNER_CODE, OWNER_HASH_LINE, OWNER_SALT, OWNER_DIGEST, OTHER_CODE, "A" * 300, "\u00c3\u00a9" * 4]
+    for response in responses:
+        text = response.text + repr(response.headers)
+        assert not [secret for secret in secrets_shown if secret in text], text
+    server_records = [record for record in caplog.records if not record.name.startswith(("httpx", "httpcore"))]
+    for record in server_records:
+        text = record.getMessage() + repr(record.args)
+        assert not [secret for secret in secrets_shown if secret in text], text
+
+
 # P3S4
-@pytest.mark.parametrize("part", ["results", "busy", "remembered", "wrong_codes", "no_leak", "refusal_line"])
+@pytest.mark.parametrize(
+    "part", ["results", "busy", "remembered", "wrong_codes", "no_leak", "refusal_line", "threadpool", "details_route"]
+)
 def test_owner_code_check(
-    part: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    part: str,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     if part == "results":
         _results(request.getfixturevalue("api"), monkeypatch)
@@ -1090,8 +1265,12 @@ def test_owner_code_check(
         _wrong_codes(monkeypatch)
     elif part == "no_leak":
         _no_leak(monkeypatch, caplog)
-    else:
+    elif part == "refusal_line":
         _refusal_line(monkeypatch, caplog)
+    elif part == "threadpool":
+        _threadpool(tmp_path, monkeypatch)
+    else:
+        _details_route(tmp_path, monkeypatch, caplog)
 
 
 # --------------------------------------------------------------------------- P3S24: the start-up lines (spec 13)
@@ -1121,11 +1300,11 @@ def _get(port: int, path: str) -> tuple[int, Any]:
 
 
 def cairn_serve(
-    tmp_path: Path, name: str, variables: Mapping[str, str], shell: str | None = None
+    tmp_path: Path, name: str, variables: Mapping[str, str], shell: str | None = None, database: str | None = None
 ) -> tuple[list[str], dict[str, Any]]:
-    """Run `cairn serve` in a subprocess of its own, with a temporary HOME and database, no repair variable but
-    `variables`, and `shell` in front of the command if given; GET /repair/settings, interrupt it, and return its
-    stderr lines and that answer.
+    """Run `cairn serve` in a subprocess of its own, with a temporary HOME and database (`database`, or one of its
+    own), no repair variable but `variables`, and `shell` in front of the command if given; GET /repair/settings,
+    interrupt it, and return its stderr lines and that answer.
     """
     home = tmp_path / f"home-{name}"
     home.mkdir()
@@ -1137,7 +1316,7 @@ def cairn_serve(
     }
     env.update({"HOME": str(home), "PYTHONPATH": CAIRN_SRC, **variables})
     command = [sys.executable, "-c", "from cairn.cli import main; main()", "serve", "--port", str(port)]
-    command += ["--db-path", str(tmp_path / f"{name}.db")]
+    command += ["--db-path", str(tmp_path / f"{database or name}.db")]
     if shell is not None:
         command = ["/bin/sh", "-c", f'{shell} exec "$@"', "sh", *command]
     process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1163,6 +1342,46 @@ def cairn_serve(
             process.kill()
             _stdout, stderr = process.communicate()
     return stderr.splitlines(), settings
+
+
+NO_ROLES = {"agent": False, "dispatcher": False}
+REFUSING_TRIGGER = (
+    "CREATE TRIGGER refuse_issue_updates BEFORE UPDATE ON intent_issues"
+    " BEGIN SELECT RAISE(ABORT, 'issue updates refused by the test'); END"
+)
+
+
+def phase2_review_database(path: Path, monkeypatch: pytest.MonkeyPatch, *, mark: bool = False) -> int:
+    """A database file holding one repair_review issue as Phase 2 writes it: recorded by this server in Phase 2's state
+    (shadow mode, slice 600, no owner code), with its frozen clock. With `mark`, its texts then hidden as a start with
+    an owner code hides them. The issue's id; nothing of the server stays in memory.
+    """
+    with monkeypatch.context() as patch:
+        clock = freeze_clock(patch)
+        repair.reset_memory()
+        repair_auth.reset()
+        patch.setattr(db, "_db_path", None)
+        db.configure(path)
+        repair_auth.configure_tokens(AGENT_TOKEN, DISPATCHER_TOKEN)
+        repair_settings.configure(slice_seconds=600)
+        with TestClient(app) as client:
+            project_id = new_project(client)
+            heartbeat(client, project_id)
+            register(client, "run-0001", project_id)
+            advance(client, clock, project_id, OPENS + 2)
+            issue = review(client, "run-0001", OPENS + 2)["issue"]
+        assert "reason" in issue["detail"] and "texts_hidden" not in issue["detail"]
+        if mark:
+            repair_settings.configure(owner_code_hash=OWNER_HASH_LINE)
+            repair.hide_or_restore_issue_texts()
+        repair.reset_memory()
+        repair_auth.reset()
+    return issue["id"]
+
+
+def issue_detail(path: Path, issue_id: int) -> dict[str, Any]:
+    with closing(sqlite3.connect(path)) as conn:
+        return json.loads(conn.execute("SELECT detail_json FROM intent_issues WHERE id = ?", (issue_id,)).fetchone()[0])
 
 
 START_UP_CASES = {
@@ -1199,17 +1418,75 @@ START_UP_CASES = {
         | {"max_extensions_per_intent": 1, "apply_requested": True, "owner_code": "ready"},
     ),
     "phase2": ({}, None, [], {"roles_configured": {"agent": False, "dispatcher": False}}),
+    # Over a database that holds a Phase 2 review issue, hidden by a first start with the code, whose INFO line does
+    # not show: a start with neither owner-code variable restores it (spec 8.2).
+    "restored": ({}, None, ["repair issue texts restored count=1"], {"roles_configured": NO_ROLES}),
+    # A BEFORE UPDATE trigger on intent_issues that raises (RAISE(ABORT, ...), which Python's sqlite3 reports as an
+    # IntegrityError): with the code and an issue to hide, and with neither variable and a marked issue.
+    "not_hidden": (
+        {HASH: OWNER_HASH_LINE},
+        None,
+        ["repair issue texts not hidden error=IntegrityError"],
+        {"owner_code": "ready", "roles_configured": NO_ROLES},
+    ),
+    "not_restored": (
+        {},
+        None,
+        ["repair issue texts not restored error=IntegrityError"],
+        {"roles_configured": NO_ROLES},
+    ),
 }
+
+
+def _prepared(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The database of a case that starts over issues, made before its start; the lines of every earlier start."""
+    path = tmp_path / f"{case}.db"
+    earlier: list[str] = []
+    if case == "restored":
+        issue_id = phase2_review_database(path, monkeypatch)
+        # A first start with the code hides the issue's texts; its INFO line does not show.
+        stderr, _settings = cairn_serve(tmp_path, "restored-hiding", WITH_CODE_VARIABLES, database=case)
+        earlier = [line for line in stderr if not line.startswith(UVICORN_PREFIXES)]
+        assert earlier == []
+        assert "reason" not in issue_detail(path, issue_id) and issue_detail(path, issue_id)["texts_hidden"] is True
+    elif case in ("not_hidden", "not_restored"):
+        issue_id = phase2_review_database(path, monkeypatch, mark=case == "not_restored")
+        before = issue_detail(path, issue_id)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute(REFUSING_TRIGGER)
+            conn.commit()
+        earlier = [json.dumps(before)]
+    return earlier
+
+
+def _after(case: str, tmp_path: Path, earlier: list[str]) -> None:
+    """What a case that starts over issues leaves in its database."""
+    path = tmp_path / f"{case}.db"
+    with closing(sqlite3.connect(path)) as conn:
+        detail = json.loads(
+            conn.execute("SELECT detail_json FROM intent_issues WHERE kind = 'repair_review'").fetchone()[0]
+        )
+    if case == "restored":
+        assert "reason" in detail and "texts_hidden" not in detail
+    else:
+        # The pass failed and rolled back: the issue is as it was, and the server started.
+        assert detail == json.loads(earlier[0])
+
+
+WITH_CODE_VARIABLES = {HASH: OWNER_HASH_LINE}
 
 
 # P3S24
 @pytest.mark.parametrize("case", list(START_UP_CASES))
-def test_the_new_start_up_lines_under_cairn_serve(case: str, tmp_path: Path) -> None:
+def test_the_new_start_up_lines_under_cairn_serve(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     variables, shell, expected, changes = START_UP_CASES[case]
     if case == "apply_on":
         # The code's hash from a file this time, as the runbook installs it.
         variables = {**variables, HASH_FILE: str(write(tmp_path / "owner-code.hash", OWNER_HASH_LINE + "\n"))}
+    earlier = _prepared(case, tmp_path, monkeypatch)
     stderr, settings = cairn_serve(tmp_path, case, variables, shell)
+    if earlier or case in ("not_hidden", "not_restored"):
+        _after(case, tmp_path, earlier)
     assert stderr, "uvicorn's own lines are missing"
     # Each line bare, as Python's last-resort handler prints a WARNING with no logging configured, each once, beside
     # uvicorn's lines and nothing else: no INFO line of spec 13 shows (apply mode's on line among them).

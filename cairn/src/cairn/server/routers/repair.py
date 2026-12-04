@@ -2,13 +2,15 @@
 
 The run endpoints need a role token (cairn.server.repair_auth): the dispatcher registers, syncs, seals and ends runs
 (sync and seal are Phase 3's, for runs on the wrapper path), and the repair agent lists the runs, reads one and posts
-its review. The Repair switch and the read-only repair settings are open, like every endpoint on main. No existing
-endpoint is changed.
+its review. The Repair switch and the read-only repair settings are open, like every endpoint on main. The owner's
+review details (Phase 3) need the owner code (cairn.server.repair_owner), checked by a `def` dependency in the
+threadpool, never by RepairRoute's async pre-check. No existing endpoint is changed.
 
 Each run endpoint works in one BEGIN IMMEDIATE transaction that starts with the sweep (for /end, the sweep follows the
 ending), and raises a refusal only once that transaction has committed, so the sweep's endings and records stand
-whatever the answer. Phase 2 records and never applies: no endpoint here moves a run's deadline, version, slices or
-state on a review, whatever its decision.
+whatever the answer. In shadow mode, Phase 2's, the server records and never applies: no endpoint here moves a run's
+deadline, version, slices or state on a review, whatever its decision. In apply mode a review's apply step, in the
+review's own transaction, may grant an extend: the run's deadline moves by one slice (cairn.server.repair, spec 7.2).
 
 Errors raised here have one shape, {"detail": {"code": ..., "message": ..., ...}}, so a client can tell a repair answer
 from FastAPI's own {"detail": "Not Found"} for an unknown route. The switch, which the UI calls, keeps the plain string
@@ -17,9 +19,9 @@ handler is added: one on the app would change the 422 body of every existing end
 RepairRoute, which checks a run route's token before FastAPI reads the body, so that a refused token is always the
 coded 401 or 503, and makes FastAPI's 422 writable when the body holds NaN, Infinity or a lone surrogate, which
 json.loads accepts and the models refuse, or an array or object nested past Python's recursion limit in one of Phase
-3's number or boolean fields (the register's ceiling and seal margin, and the new fields of the sync, the seal and
-/end), rather than a 500; on Phase 3's sync and seal also when the whole body is such an array, or bytes that are not
-UTF-8 sent without a JSON content type.
+3's number or boolean fields (the register's ceiling and seal margin, the review's reviewer_pinned, and the new fields
+of the sync, the seal and /end), rather than a 500; on Phase 3's sync and seal also when the whole body is such an
+array, or bytes that are not UTF-8 sent without a JSON content type.
 """
 
 from __future__ import annotations
@@ -62,6 +64,7 @@ from cairn.server.repair import (
     repair_lapse_seconds,
     replace_lone_surrogates,
     review_body,
+    review_details,
     review_record,
     review_rules,
     run_view,
@@ -84,6 +87,7 @@ from cairn.server.repair_auth import (
 from cairn.server.repair_models import (
     MAX_SECONDS,
     RepairSettingsView,
+    ReviewDetailsResponse,
     ReviewRequest,
     ReviewResponse,
     RunDetailView,
@@ -127,9 +131,10 @@ def _json_safe(value: Any) -> Any:
 
 def _not_echoed(route: APIRoute) -> frozenset[tuple[str, ...]]:
     """Where FastAPI's 422 places the route's body fields that its model refuses as an array or an object before walking
-    them (the model's SCALAR_FIELDS: the register's ceiling and seal margin, the sync's, the seal's and /end's Phase 3
-    fields), and the whole body, where the model says so (WHOLE_BODY_NOT_ECHOED: the sync's and the seal's). Each
-    route has its own: a review's expected_version, and the whole body of Phase 2's routes, keep Phase 2's echo.
+    them (the model's SCALAR_FIELDS: the register's ceiling and seal margin, the review's reviewer_pinned, the sync's,
+    the seal's and /end's Phase 3 fields), and the whole body, where the model says so (WHOLE_BODY_NOT_ECHOED: the
+    sync's and the seal's). Each route has its own: a review's expected_version, and the whole body of Phase 2's routes,
+    keep Phase 2's echo.
     """
     body = route.body_field
     model = body.field_info.annotation if body is not None else None
@@ -620,8 +625,9 @@ def get_run(run_id: str) -> dict[str, Any]:
     dependencies=[Depends(require_agent("runs.review"))],
 )
 def post_review(run_id: str, body: ReviewRequest, response: Response) -> dict[str, Any]:
-    """Record the agent's review of the run's window as a shadow repair_review issue (201), or answer a retry of a
-    recorded review with it (200). Recorded, never applied.
+    """Record the agent's review of the run's window as a repair_review issue (201), or answer a retry of a recorded
+    review with it (200). In shadow mode recorded, never applied, as in Phase 2; in apply mode the apply step decides
+    it in this transaction, and it is stored with its result (record_agent_review, spec 7.2).
     """
     refusal: RepairError | None = None
     answer: dict[str, Any] | None = None
@@ -655,7 +661,13 @@ def post_review(run_id: str, body: ReviewRequest, response: Response) -> dict[st
 def _review_refusal(
     run: sqlite3.Row, stored: sqlite3.Row | None, body: ReviewRequest, now: datetime
 ) -> RepairError | None:
-    """Checks 3 to 13 of a review post, in order (1, an unknown run, and 2, a replay, come before)."""
+    """Checks 2a to 13 of a review post, in order (1, an unknown run, and 2, a replay, come before)."""
+    if repair_settings.current().apply_mode and body.decision in ("extend", "detach") and body.expected_version is None:
+        # Check 2a (spec 7.2): an extend or a detach in apply mode names the version it decides on. Shadow mode keeps
+        # Phase 2's optional field.
+        return repair_error(
+            422, "expected_version_required", "expected_version is required for an extend or a detach in apply mode"
+        )
     if stored is not None:
         if stored["source"] == "agent":
             return repair_error(
@@ -721,6 +733,31 @@ def put_project_repair(project_id: str, body: UpdateProjectRepairRequest, reques
     if changed:
         log_repair_switch(project_id, body.enabled, request)
     return meta
+
+
+def _owner_for_review_details(request: Request) -> None:
+    """The owner check of the review details (spec 4.4, 7.9): a `def` dependency, so FastAPI runs it, and the slow
+    check it may make, in its threadpool, never on the event loop. Not registered with repair_auth, so RepairRoute's
+    async pre-check never calls it. Without an owner code configured the details answer 503: they exist only with one.
+    """
+    repair_owner.require_owner(request, "projects.reviews", configured_only=True)
+
+
+@router.get(
+    "/projects/{project_id}/repair/reviews",
+    response_model=ReviewDetailsResponse,
+    dependencies=[Depends(_owner_for_review_details)],
+)
+def get_project_review_details(project_id: str) -> dict[str, Any]:
+    """The project's agent reviews for the owner, newest first, with the display copies of their texts (spec 7.9).
+    Read in a read-only transaction, with no sweep; 404 "Project not found" for an unknown project, once the owner
+    code has passed.
+    """
+    with db.get_conn() as conn:
+        conn.execute("BEGIN")  # one snapshot, read only
+        get_project_or_404(conn, project_id)
+        reviews = review_details(conn, project_id)
+    return {"reviews": reviews}
 
 
 @router.get("/repair/settings", response_model=RepairSettingsView)

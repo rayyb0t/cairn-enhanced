@@ -210,6 +210,17 @@ class ReviewRequest(_RepairRequest):
     model: str | None = Field(default=None, max_length=MODEL_MAX_CHARS)
     digest: str | None = Field(default=None, max_length=DIGEST_MAX_CHARS)
     raw_output: str | None = Field(default=None, max_length=RAW_OUTPUT_MAX_CHARS)
+    # Phase 3 (spec 7.2, 10.1): the agent's statement that its reviewer pin is in force and its reviewer is reached over
+    # TLS. In apply mode, an extend without it is refused (reviewer_not_pinned); in shadow mode it changes nothing.
+    reviewer_pinned: bool | None = None
+
+    # The fields refused as an array or an object before anything walks them, whose 422 does not echo such a value.
+    SCALAR_FIELDS: ClassVar[tuple[str, ...]] = ("reviewer_pinned",)
+
+    @field_validator("reviewer_pinned", mode="before")
+    @classmethod
+    def reviewer_pinned_not_an_array_or_object(cls, value: Any) -> Any:
+        return refuse_array_or_object(value, "bool_type")
 
     @field_validator("reason")
     @classmethod
@@ -388,11 +399,41 @@ class ReviewRecord(BaseModel):
 
 
 class ReviewResponse(BaseModel):
+    """A review post's answer: the server's mode when the review was recorded, and whether the apply step changed its
+    run (true only for a granted extension, spec 7.2), as stored, also on a replay.
+    """
+
     created: bool
-    mode: Literal["shadow"]
-    applied: Literal[False]
+    mode: Literal["shadow", "apply"]
+    applied: bool
     review: ReviewRecord
     issue: IntentIssue | None = None
+
+
+class ReviewDetails(BaseModel):
+    """One agent review as the owner reads it (GET /projects/{project_id}/repair/reviews, spec 7.9): the review's own
+    columns, and the display copies of its texts, cut from its stored detail as Phase 2's issue cuts them. Never the
+    digest or the raw output.
+    """
+
+    issue_id: int | None = None
+    run_id: str
+    intent_id: str
+    window: int
+    decision: str
+    created_at: str
+    reason: str
+    evidence: list[str]
+    next_step: str | None = None
+    fallback: str | None = None
+    model: str | None = None
+    display_truncated: bool
+
+
+class ReviewDetailsResponse(BaseModel):
+    """GET /projects/{project_id}/repair/reviews: the project's agent reviews, newest first."""
+
+    reviews: list[ReviewDetails]
 
 
 class RolesConfigured(BaseModel):

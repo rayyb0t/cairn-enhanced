@@ -22,26 +22,38 @@ run's end, decided by its row, a late exit report of a run already ended include
 repair_overrun issue. P3S25: the two new routes check their token before the body. P3S26: every answer validates
 against its model, with no key dropped.
 
+The apply step and what issues carry (spec 7.2, 7.9, 8; build step 4). P3S8: an extend granted in the transaction
+that records it, rolled back with it, by the run's own slice after a restart with another. P3S9: each apply rule's
+refusal, in order. P3S10: expected_version required in apply mode only. P3S11-P3S13: the limits, under concurrency,
+held by the extended runs of every project until 60 s past their deadline, and counted over the attempts of one
+project's intent. P3S19: with an owner code configured, ready or unusable, issues carry the decision only; the texts
+hidden and restored at a start, and a start that can restore none silent. P3S20: the owner's review details. P3S21:
+SV36's reviews in apply mode. P3S22: shadow mode against the base commit's server.
+
 The server fixture is Phase 2's (both role tokens, the clock frozen) with Phase 3's settings configured before the app
 starts, which its lifespan then keeps: shadow mode without an owner code, or apply mode with one (spec 17). Projects are
-created and switched with the owner code, which the server checks from build step 5 on and ignores before. Until build
-step 4 brings the apply step, an extension is made directly in the table, by the UPDATE of a grant (spec 7.2), and a
-grant also marks the review's stored detail and issue as the apply step marks them (spec 6.4). Every owner code and
-token here is an obviously fake one, never printed; no test writes a hash file.
+created and switched with the owner code, which the server checks from build step 5 on and ignores before. In apply
+mode an extension is granted by the apply step, to a review sent with the reviewer pin (spec 7.2, 10.1). Shadow mode
+never grants one, so there the tests of the dispatcher's calls make it directly in the table, by the grant's UPDATE
+(spec 7.2), and mark the review's stored detail and issue as the apply step marks them (spec 6.4). Every owner code and
+token here is an obviously fake one, never printed; a hash file a test writes is in its own temporary folder.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tarfile
+import threading
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -98,6 +110,8 @@ from cairn.server.app import app
 from cairn.server.models import IntentIssue
 from cairn.server.repair_models import (
     RepairSettingsView,
+    ReviewDetailsResponse,
+    ReviewRequest,
     ReviewResponse,
     RunDetailView,
     RunEndResponse,
@@ -313,8 +327,9 @@ def reviews_of(run_id: str) -> list[tuple[int, str, str]]:
 
 
 def extend_in_table(run_id: str, now: float) -> None:
-    """An extension as the apply step grants it (spec 7.2, its UPDATE), made directly in the table until build step 4:
-    the deadline one slice later, the run's own slice, and the version and slices_used one higher.
+    """An extension as the apply step grants it (spec 7.2, its UPDATE), made directly in the table, for shadow mode,
+    which never grants one: the deadline one slice later, the run's own slice, and the version and slices_used one
+    higher.
     """
     with db.get_conn() as conn:
         run = conn.execute(
@@ -1206,13 +1221,13 @@ def test_windows_after_an_extension(
         assert run_detail(api, "run-0001")["window"] == window_of(
             0, BUDGET, margin, number=1, reviewable=True, status="pending"
         )
+        # Both runs' extends are granted by the apply step (spec 7.2).
         keep_alive(api, clock, claims, OPENS + 2)
         for run_id in ("run-0001", "run-0002"):
-            response = post_review(api, run_id, review_body(OPENS + 2))
+            response = post_review(api, run_id, extend_review("apply", OPENS + 2))
             assert response.status_code == 201, response.text
+            assert response.json()["applied"] is True
         keep_alive(api, clock, claims, OPENS + 10)
-        for run_id in ("run-0001", "run-0002"):
-            extend_in_table(run_id, OPENS + 10)
 
         # Window 2 is the last slice, [deadline - slice, deadline], with the same fractions and cut-off, never
         # reviewable. The first sweep settles it with nothing recorded.
@@ -1423,7 +1438,8 @@ def sync_fields(
 
 def mark_review(run_id: str, now: float, marks: dict[str, Any]) -> None:
     """Merge `marks` into the stored detail and the issue of the run's agent review of window 1, as the apply step
-    writes its result into both (spec 7.2, 6.4): directly in the tables until build step 4.
+    writes its result into both (spec 7.2, 6.4): directly in the tables, for shadow mode, where the apply step writes
+    nothing.
     """
     with db.get_conn() as conn:
         review = conn.execute(
@@ -1446,7 +1462,7 @@ def mark_review(run_id: str, now: float, marks: dict[str, Any]) -> None:
 
 
 def grant_in_table(run_id: str, now: float) -> None:
-    """An extend granted as the apply step grants it, until build step 4 brings that step: the grant's UPDATE
+    """An extend granted as the apply step grants it, for shadow mode, which never grants one: the grant's UPDATE
     (extend_in_table), and the run's agent review of window 1 marked granted, in its stored detail and its issue, with
     the version the grant made, the deadline before it, and the run's new deadline and slices (spec 7.2, 6.4).
     """
@@ -1466,6 +1482,26 @@ def grant_in_table(run_id: str, now: float) -> None:
             "slices_used": after["slices_used"],
         },
     )
+
+
+def extend_review(mode: str, digest_elapsed_seconds: float, **changes: Any) -> dict[str, Any]:
+    """An extend as the agent sends it: in apply mode with the reviewer pin, so that the apply step grants it if every
+    limit holds (spec 7.2, 10.1); in shadow mode as Phase 2's agent sends it.
+    """
+    pinned = {"reviewer_pinned": True} if mode == "apply" else {}
+    return review_body(digest_elapsed_seconds, **{**pinned, **changes})
+
+
+def extension_granted(client: TestClient, mode: str, run_id: str, now: float) -> None:
+    """The run's extend of window 1, posted earlier with extend_review, made a grant: in apply mode the apply step
+    granted it then, which is checked here; in shadow mode it is made now in the table (grant_in_table).
+    """
+    del client
+    if mode == "apply":
+        assert stored_review(run_id)["apply_status"] in ("granted", "applied"), run_id
+        assert run_row(run_id)["slices_used"] == 1
+    else:
+        grant_in_table(run_id, now)
 
 
 def review_issue(run_id: str) -> dict[str, Any]:
@@ -1612,16 +1648,17 @@ def test_sync(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCapture
         )
         assert sync_answer(response) == sync_fields("run-0001", 5)
 
-        # An extend granted (in the table until build step 4): the sync answers the new deadline and version, and the
-        # extension stays granted until the dispatcher reports that version written. Then applied_version takes it,
-        # and the extension reads applied, in the review's stored detail and in its issue, from the sync that wrote it.
+        # An extend granted (by the apply step in apply mode, in the table in shadow mode): the sync answers the new
+        # deadline and version, and the extension stays granted until the dispatcher reports that version written.
+        # Then applied_version takes it, and the extension reads applied, in the review's stored detail and in its
+        # issue, from the sync that wrote it.
         keep_alive(api, clock, claims, OPENS + 2)
         for run_id in ("run-0001", "run-0004"):
-            response = post_review(api, run_id, review_body(OPENS + 2))
+            response = post_review(api, run_id, extend_review(mode, OPENS + 2))
             assert response.status_code == 201, response.text
         keep_alive(api, clock, claims, OPENS + 10)
         for run_id in ("run-0001", "run-0004"):
-            grant_in_table(run_id, OPENS + 10)
+            extension_granted(api, mode, run_id, OPENS + 10)
         keep_alive(api, clock, claims, OPENS + 13)
         extended: dict[str, Any] = {"version": 2, "slices": 1}
         assert sync_answer(sync(api, "run-0001", 1)) == sync_fields("run-0001", OPENS + 13, **extended)
@@ -1764,13 +1801,14 @@ def test_seal(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCapture
             register(api, run_id, wrapper_body(project_id, intent_id, worker))
         keep_alive(api, clock, claims, OPENS + 2)
         continued = review_body(OPENS + 2, decision="continue", review_id="rv-continue-0123456789")
-        extend = review_body(OPENS + 2, review_id="rv-extend-0123456789")
+        extend = extend_review(mode, OPENS + 2, review_id="rv-extend-0123456789")
         for run_id, body in (("run-0002", continued), ("run-0003", extend)):
             response = post_review(api, run_id, body)
             assert response.status_code == 201, response.text
 
         # Before the current window's cut-off, by the server's clock: 409 too_early, with the time left and the cut-off;
-        # nothing changes.
+        # nothing changes. (A read first, whose sweep settles window 2 of run-0003, extended in apply mode just now.)
+        run_detail(api, "run-0003")
         stored = table("repair_runs")
         detail = coded(seal(api, "run-0001", 1), 409, "too_early")
         assert {key: value for key, value in detail.items() if key != "message"} == {
@@ -1780,10 +1818,10 @@ def test_seal(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCapture
         }
         assert table("repair_runs") == stored
 
-        # The extension (in the table until build step 4): window 2 of run-0003 is its current window, never
-        # reviewable, so before any seal a review of it gets 409 not_reviewable.
+        # The extension (by the apply step in apply mode, in the table in shadow mode): window 2 of run-0003 is its
+        # current window, never reviewable, so before any seal a review of it gets 409 not_reviewable.
         keep_alive(api, clock, claims, OPENS + 10)
-        grant_in_table("run-0003", OPENS + 10)
+        extension_granted(api, mode, "run-0003", OPENS + 10)
         window_2 = review_body(OPENS + 2, window=2, review_id="rv-window-2-0123456789")
         coded(post_review(api, "run-0003", window_2), 409, "not_reviewable")
 
@@ -1963,6 +2001,8 @@ def test_seal(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCapture
 
 # The runs of P3S17. Each but the last two is granted one slice in window 1 (granted_version 2, previous_deadline_at
 # the budget's end); "refused" is an extend that the apply step refused, "continue" a continue, which has no status.
+# In apply mode the apply step grants and refuses them, with the count of extended runs at its largest, 16, so that
+# the thirteen grants fit; in shadow mode, which never applies one, the test makes them in the table.
 STATUS_RUNS = [
     "synced",
     "lower",
@@ -2008,6 +2048,8 @@ FINAL_STATUS: dict[str, str | None] = {
 @pytest.mark.parametrize("mode", MODES)
 def test_apply_status_through_the_end(mode: str, tmp_path: Path, clock: Clock) -> None:
     with phase3_server(tmp_path, mode) as api:
+        if mode == "apply":
+            configure_apply(max_extended_runs=16)
         project_id = create_project(api, intents=len(STATUS_RUNS))
         claims = dict(zip(STATUS_RUNS, claims_of(project_id, len(STATUS_RUNS)), strict=True))
         runs = {name: f"run-{name}" for name in STATUS_RUNS}
@@ -2025,15 +2067,28 @@ def test_apply_status_through_the_end(mode: str, tmp_path: Path, clock: Clock) -
 
         keep(OPENS + 2)
         for name in STATUS_RUNS:
-            body = review_body(OPENS + 2, decision="continue" if name == "continue" else "extend")
+            if name == "continue":
+                body = review_body(OPENS + 2, decision="continue")
+            elif name == "refused":
+                body = review_body(OPENS + 2)  # without the pin: refused reviewer_not_pinned in apply mode
+            else:
+                body = extend_review(mode, OPENS + 2)
             response = post_review(api, runs[name], body)
             assert response.status_code == 201, response.text
         keep(OPENS + 10)
-        refused = {"mode": "apply", "applied": False, "apply_status": "refused", "refused_by": "limit_extended_runs"}
-        mark_review(runs["refused"], OPENS + 10, refused)
         granted = [name for name in STATUS_RUNS if name not in ("refused", "continue")]
+        if mode == "apply":
+            assert (stored_review(runs["refused"])["refused_by"], len(granted)) == ("reviewer_not_pinned", 13)
+        else:
+            refused = {
+                "mode": "apply",
+                "applied": False,
+                "apply_status": "refused",
+                "refused_by": "limit_extended_runs",
+            }
+            mark_review(runs["refused"], OPENS + 10, refused)
         for name in granted:
-            grant_in_table(runs[name], OPENS + 10)
+            extension_granted(api, mode, runs[name], OPENS + 10)
         expected: dict[str, tuple[Any, Any]] = {name: ("granted", "granted") for name in granted}
         expected["refused"] = ("refused", "refused")
         expected["continue"] = (None, None)
@@ -2137,10 +2192,10 @@ def test_end_fields(mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogC
             body = run_body(project_id, intent_id, worker) if forward else wrapper_body(project_id, intent_id, worker)
             register(api, f"run-{number:04d}", body)
         keep_alive(api, clock, claims, OPENS + 2)
-        response = post_review(api, "run-0004", review_body(OPENS + 2))
+        response = post_review(api, "run-0004", extend_review(mode, OPENS + 2))
         assert response.status_code == 201, response.text
         keep_alive(api, clock, claims, OPENS + 10)
-        grant_in_table("run-0004", OPENS + 10)
+        extension_granted(api, mode, "run-0004", OPENS + 10)
         now = OPENS + 20
         keep_alive(api, clock, claims, now)
 
@@ -2416,10 +2471,10 @@ def test_response_models_carry_every_key(mode: str, tmp_path: Path, clock: Clock
                 answer = model_answer(ReviewResponse, response.json())
                 assert set(answer) == REVIEW_ANSWER_KEYS and set(answer["review"]) == REVIEW_RECORD_KEYS
                 assert answer["issue"] is not None and set(answer["issue"]) == ISSUE_KEYS
-        response = post_review(api, "run-0004", review_body(OPENS + 2, review_id="rv-extend-in-table-0123456789"))
+        response = post_review(api, "run-0004", extend_review(mode, OPENS + 2, review_id="rv-extended-0123456789"))
         assert response.status_code == 201, response.text
         keep_alive(api, clock, claims, OPENS + 10)
-        grant_in_table("run-0004", OPENS + 10)
+        extension_granted(api, mode, "run-0004", OPENS + 10)
 
         # Sync and seal answers, and the sync fields of a seal's 409 stale_version.
         for run_id, version in (("run-0004", 1), ("run-0004", 2), ("run-0005", 1)):
@@ -2451,3 +2506,1691 @@ def test_response_models_carry_every_key(mode: str, tmp_path: Path, clock: Clock
         )
         assert response.status_code == 200, response.text
         assert set(model_answer(RunEndResponse, response.json())["run"]) == RUN_VIEW_KEYS
+
+
+# --------------------------------------------------------------------------- the apply step (spec 7.2): P3S8-P3S13
+
+# The grant's UPDATE (spec 7.2): the one statement that moves a run's deadline.
+GRANT_UPDATE = re.compile(r"\s*UPDATE\s+repair_runs\s+SET\s+deadline_at\b")
+# The keys of a review's texts, which only the owner reads once an owner code is configured (spec 8.1).
+OWNER_ONLY_KEYS = ("reason", "evidence", "next_step", "display_truncated", "fallback", "model")
+# review_body's texts as a stored review holds them, and as Phase 2's issue shows them.
+STORED_TEXTS = {
+    "reason": "The squashfs extraction is advancing steadily and the next step depends on its result.",
+    "evidence": ["E14 t+21:10 second partition found", "E16 t+22:10 extraction reports 70%"],
+    "next_step": "List /etc once the extraction finishes",
+    "fallback": None,
+    "model": "test-model",
+}
+SHOWN_TEXTS = {**STORED_TEXTS, "display_truncated": False}
+
+
+def configure_apply(slice_seconds: int = SLICE, **limits: int) -> None:
+    """Apply mode with the owner code, this slice and these limits, as a start with them sets them (called again, as a
+    restart with other values would).
+    """
+    repair_auth.configure_tokens(AGENT_TOKEN, DISPATCHER_TOKEN)
+    repair_settings.configure(apply=True, slice_seconds=slice_seconds, owner_code_hash=OWNER_HASH_LINE, **limits)
+    assert repair_settings.current().apply_mode
+
+
+def pinned_review(digest_elapsed_seconds: float, **changes: Any) -> dict[str, Any]:
+    """A review as the agent sends it with its reviewer pin in force and its reviewer over TLS (spec 10.1)."""
+    return review_body(digest_elapsed_seconds, **{"reviewer_pinned": True, **changes})
+
+
+def recorded(client: TestClient, run_id: str, body: dict[str, Any], status: int = 201) -> dict[str, Any]:
+    """A review post's answer, after checking its status and that it validates against ReviewResponse."""
+    response = post_review(client, run_id, body)
+    assert response.status_code == status, response.text
+    answer = response.json()
+    assert ReviewResponse.model_validate(answer).model_dump() == answer
+    return answer
+
+
+def refused_by(answer: dict[str, Any]) -> str:
+    """What refused an extend or a detach in apply mode, in the answer and its issue (spec 7.2, 6.4)."""
+    detail = answer["issue"]["detail"]
+    assert (answer["mode"], answer["applied"], detail["mode"], detail["applied"]) == ("apply", False, "apply", False)
+    assert detail["apply_status"] == "refused", detail
+    return detail["refused_by"]
+
+
+def review_timing(elapsed: float, *, start: int = 0) -> dict[str, Any]:
+    """The timing keys of a window-1 review of a run started `start` s after START with BUDGET, reviewed `elapsed` s
+    after its start (spec 8.1).
+    """
+    return {
+        "window": 1,
+        "run_started_at": at(start),
+        "elapsed_seconds": elapsed,
+        "budget_seconds": BUDGET,
+        "window_seconds": BUDGET,
+        "deadline_at": at(start + BUDGET),
+        "slices_used": 0,
+    }
+
+
+def granted_marks(*, start: int = 0, slice_seconds: int = SLICE) -> dict[str, Any]:
+    """What a grant writes into the stored review and its issue, for a run started `start` s after START with BUDGET:
+    the apply status, the version it made, the deadline before it, and the run's new deadline and slices (spec 6.4).
+    """
+    return {
+        "apply_status": "granted",
+        "granted_version": 2,
+        "previous_deadline_at": at(start + BUDGET),
+        "deadline_at": at(start + BUDGET + slice_seconds),
+        "slices_used": 1,
+    }
+
+
+def run_state(run_id: str) -> tuple[Any, ...]:
+    """What an extension changes on a run's row, and what it must leave: its deadline, version, slices and state."""
+    row = run_row(run_id)
+    return row["deadline_at"], row["version"], row["slices_used"], row["state"], row["ended_at"]
+
+
+def recorded_line(run_id: str, project_id: str, intent_id: str, decision: str, applied: str) -> str:
+    """The review line of apply mode (spec 7.2, 13)."""
+    return (
+        f"repair review recorded run={run_id} project={project_id} intent={intent_id} window=1 decision={decision}"
+        f" fallback=None mode=apply applied={applied}"
+    )
+
+
+@contextlib.contextmanager
+def failing_after_the_grant(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """An exception injected after the grant's UPDATE: every connection opened in the block raises on the first
+    statement it is given after one that moved a run's deadline, so the review's transaction fails right after its
+    UPDATE ran. The statements that moved a deadline are listed.
+    """
+    connect = sqlite3.connect
+    granted: list[str] = []
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+            if granted:
+                raise sqlite3.OperationalError("injected after the grant's UPDATE")
+            cursor = super().execute(sql, *args)
+            if GRANT_UPDATE.match(sql):
+                granted.append(sql)
+            return cursor
+
+    def failing_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        return connect(*args, factory=Connection, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", failing_connect)
+        yield granted
+
+
+def _granted(api: TestClient, project_id: str, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.clear()
+    answer = recorded(api, "run-0001", pinned_review(OPENS + 2))
+    # The run's deadline one slice later, its version and slices_used one higher, in the review's transaction.
+    row = run_row("run-0001")
+    assert run_state("run-0001") == (at(BUDGET + SLICE), 2, 1, "running", None)
+    assert (row["updated_at"], row["applied_version"], row["slice_seconds"], row["started_at"]) == (
+        at(OPENS + 2),
+        1,
+        SLICE,
+        at(0),
+    )
+    # The answer: apply mode, applied; its issue granted, with the deadline before it, and, with the owner code
+    # configured, the decision and its timing only (spec 8.1).
+    marks = granted_marks()
+    assert (answer["created"], answer["mode"], answer["applied"]) == (True, "apply", True)
+    issue = answer["issue"]
+    assert issue["detail"] == {
+        "decision": "extend",
+        "mode": "apply",
+        "applied": True,
+        **review_timing(OPENS + 2),
+        "slice_seconds": SLICE,
+        **marks,
+        "texts_hidden": True,
+    }
+    assert issue == {**issue, "kind": "repair_review", "run_id": "run-0001", "created_at": at(OPENS + 2)}
+    # The stored review holds the same result, beside the full texts.
+    assert stored_review("run-0001") == {
+        "decision": "extend",
+        "mode": "apply",
+        "applied": True,
+        **review_timing(OPENS + 2),
+        **STORED_TEXTS,
+        "expected_version": 1,
+        "digest_elapsed_seconds": OPENS + 2,
+        "transcript_cut_seconds": OPENS + 2 - 12,
+        "slice_seconds": SLICE,
+        **marks,
+    }
+    assert repair_lines(caplog) == [
+        recorded_line("run-0001", project_id, "i001", "extend", "true"),
+        f"repair extension granted run=run-0001 version=2 deadline_at={at(BUDGET + SLICE)}",
+    ]
+    assert {level for level, _message in records(caplog, "cairn.server.repair")} == {logging.INFO}
+    # Window 2 is the slice, never reviewable; the run's view carries the new deadline and version.
+    detail = run_detail(api, "run-0001")
+    assert (detail["deadline_at"], detail["version"], detail["slices_used"]) == (at(BUDGET + SLICE), 2, 1)
+    assert detail["window"] == window_of(BUDGET, SLICE, 10, number=2, reviewable=False, status="not_reviewable")
+    # A replay answers the stored result, and changes nothing.
+    stored = table("repair_runs")
+    assert recorded(api, "run-0001", pinned_review(OPENS + 2), status=200) == {**answer, "created": False}
+    assert table("repair_runs") == stored
+
+
+def _rolled_back(
+    api: TestClient, project_id: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = (table("repair_runs"), table("repair_reviews"), table("intent_issues"))
+    caplog.clear()
+    with failing_after_the_grant(monkeypatch) as granted, pytest.raises(sqlite3.OperationalError, match="injected"):
+        post_review(api, "run-0001", pinned_review(OPENS + 2))
+    # The UPDATE ran, then the transaction failed: neither the review, nor its issue, nor the extension is left, and
+    # no line names them.
+    assert len(granted) == 1, granted
+    assert (table("repair_runs"), table("repair_reviews"), table("intent_issues")) == before
+    assert run_state("run-0001") == (at(BUDGET), 1, 0, "running", None)
+    assert repair_lines(caplog, "repair review") == [] and repair_lines(caplog, "repair extension") == []
+    # So the same review is then recorded and granted, as if the failed one had never come.
+    answer = recorded(api, "run-0001", pinned_review(OPENS + 2))
+    assert (answer["applied"], run_state("run-0001")) == (True, (at(BUDGET + SLICE), 2, 1, "running", None))
+    assert repair_lines(caplog) == [
+        recorded_line("run-0001", project_id, "i001", "extend", "true"),
+        f"repair extension granted run=run-0001 version=2 deadline_at={at(BUDGET + SLICE)}",
+    ]
+
+
+def _slice_changed(api: TestClient, mode: str, configured: int) -> None:
+    # The run registered at 900 s with a ceiling of budget + 930 s; the server now runs with another slice, as after
+    # a restart. A grant adds the run's own slice, which rule 7 checks, and the review names it (spec 7.2, 8.1).
+    configure_settings(mode, configured)
+    assert poll(api)["slice_seconds"] == configured
+    assert run_row("run-0001")["slice_seconds"] == SLICE
+    if mode == "apply":
+        answer = recorded(api, "run-0001", pinned_review(OPENS + 2))
+        assert (answer["applied"], answer["issue"]["detail"]["apply_status"]) == (True, "granted")
+        assert run_state("run-0001") == (at(BUDGET + SLICE), 2, 1, "running", None)
+        assert run_detail(api, "run-0001")["window"] == window_of(
+            BUDGET, SLICE, 10, number=2, reviewable=False, status="not_reviewable"
+        )
+        assert answer["issue"]["detail"] == {
+            "decision": "extend",
+            "mode": "apply",
+            "applied": True,
+            **review_timing(OPENS + 2),
+            "slice_seconds": SLICE,
+            **granted_marks(),
+            "texts_hidden": True,
+        }
+        assert stored_review("run-0001")["slice_seconds"] == SLICE
+    else:
+        # Shadow mode applies nothing; the extend's issue names the run's slice too, with Phase 2's keys.
+        answer = recorded(api, "run-0001", review_body(OPENS + 2))
+        assert (answer["mode"], answer["applied"]) == ("shadow", False)
+        assert answer["issue"]["detail"] == {
+            "decision": "extend",
+            "mode": "shadow",
+            "applied": False,
+            **review_timing(OPENS + 2),
+            **SHOWN_TEXTS,
+            "slice_seconds": SLICE,
+        }
+        assert stored_review("run-0001")["slice_seconds"] == SLICE
+        assert run_state("run-0001") == (at(BUDGET), 1, 0, "running", None)
+
+
+# P3S8
+@pytest.mark.parametrize("case", ["granted", "rolled_back", "apply_1200", "apply_600", "shadow_1200", "shadow_600"])
+def test_an_extend_is_applied_in_the_review_transaction(
+    case: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture_repair_logs(caplog)
+    mode = "shadow" if case.startswith("shadow") else "apply"
+    with phase3_server(tmp_path, mode) as api:
+        project_id = create_project(api, intents=1)
+        claims = claims_of(project_id, 1)
+        heartbeats(api, claims)
+        register(api, "run-0001", wrapper_body(project_id, "i001", "w1"))
+        assert run_row("run-0001")["ceiling_seconds"] == BUDGET + SLICE + CEILING_MARGIN_SECONDS
+        keep_alive(api, clock, claims, OPENS + 2)
+        if case == "granted":
+            _granted(api, project_id, caplog)
+        elif case == "rolled_back":
+            _rolled_back(api, project_id, caplog, monkeypatch)
+        else:
+            _slice_changed(api, mode, int(case.split("_")[1]))
+
+
+# P3S9
+def test_refused_extends_are_recorded(tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture) -> None:
+    capture_repair_logs(caplog)
+    pinned = {"reviewer_pinned": True}
+    # (run, its ceiling (None: the forward path), the review's changes, the limits in force, what refuses it), in spec
+    # 7.2's order. Each run fails its rule and, where it can, every rule after it, so the first one is what refuses it.
+    # A ceiling at the budget leaves no room for a slice (rule 7).
+    cases: list[tuple[str, int | None, dict[str, Any], dict[str, int], str | None]] = [
+        ("run-detach", None, {"decision": "detach"}, {}, "detach_not_enabled"),
+        ("run-unpinned", None, {}, {}, "reviewer_not_pinned"),
+        ("run-pin-false", CEILING, {"reviewer_pinned": False}, {}, "reviewer_not_pinned"),
+        ("run-pin-null", CEILING, {"reviewer_pinned": None}, {}, "reviewer_not_pinned"),
+        ("run-forward", None, pinned, {}, "not_on_wrapper_path"),
+        (
+            "run-per-run",
+            BUDGET,
+            pinned,
+            {"max_extensions_per_run": 0, "max_extensions_per_intent": 0, "max_extended_runs": 0},
+            "limit_per_run",
+        ),
+        (
+            "run-per-intent",
+            BUDGET,
+            pinned,
+            {"max_extensions_per_intent": 0, "max_extended_runs": 0},
+            "limit_per_intent",
+        ),
+        ("run-extended-runs", BUDGET, pinned, {"max_extended_runs": 0}, "limit_extended_runs"),
+        ("run-ceiling", BUDGET + SLICE - 1, pinned, {}, "limit_ceiling"),
+        # The rule's edge: a deadline one slice later exactly at the ceiling is granted.
+        ("run-at-ceiling", BUDGET + SLICE, pinned, {}, None),
+        ("run-continue", CEILING, {"decision": "continue", **pinned}, {}, None),
+    ]
+    with phase3_server(tmp_path, "apply") as api:
+        project_id = create_project(api, intents=len(cases) + 1)
+        claims = claims_of(project_id, len(cases) + 1)
+        heartbeats(api, claims)
+        for (run_id, ceiling, *_rest), (_project, intent_id, worker) in zip(cases, claims, strict=False):
+            changes = {} if ceiling is None else {"ceiling_seconds": ceiling, "seal_margin_seconds": 10}
+            register(api, run_id, run_body(project_id, intent_id, worker, **changes))
+        register(api, "run-guard", wrapper_body(project_id, claims[-1][1], claims[-1][2]))
+        keep_alive(api, clock, claims, OPENS + 2)
+
+        for number, (run_id, _ceiling, changes, limits, refusal) in enumerate(cases, start=1):
+            configure_apply(**limits)
+            before = run_state(run_id)
+            caplog.clear()
+            answer = recorded(api, run_id, review_body(OPENS + 2, **changes))
+            decision = answer["review"]["decision"]
+            detail = answer["issue"]["detail"]
+            stored = stored_review(run_id)
+            intent_id = f"i{number:03d}"
+            if refusal is not None:
+                # Recorded, applied false, with what refused it; the run is as it was.
+                assert refused_by(answer) == refusal, run_id
+                assert (stored["mode"], stored["applied"], stored["apply_status"], stored["refused_by"]) == (
+                    "apply",
+                    False,
+                    "refused",
+                    refusal,
+                )
+                assert run_state(run_id) == before, run_id
+                assert repair_lines(caplog) == [
+                    recorded_line(run_id, project_id, intent_id, decision, "false"),
+                    f"repair extension refused run={run_id} reason={refusal}",
+                ]
+                assert detail == {
+                    "decision": decision,
+                    "mode": "apply",
+                    "applied": False,
+                    **review_timing(OPENS + 2),
+                    **({"slice_seconds": SLICE} if decision == "extend" else {}),
+                    "apply_status": "refused",
+                    "refused_by": refusal,
+                    "texts_hidden": True,
+                }
+            elif decision == "continue":
+                # A continue applies nothing: apply mode, applied false, no apply status, no extension line.
+                assert (answer["mode"], answer["applied"], detail["mode"], detail["applied"]) == (
+                    "apply",
+                    False,
+                    "apply",
+                    False,
+                )
+                assert "apply_status" not in detail and "apply_status" not in stored
+                assert run_state(run_id) == before
+                assert repair_lines(caplog) == [recorded_line(run_id, project_id, intent_id, decision, "false")]
+            else:
+                assert (answer["applied"], detail["apply_status"]) == (True, "granted")
+                assert run_state(run_id) == (at(BUDGET + SLICE), 2, 1, "running", None)
+                assert repair_lines(caplog) == [
+                    recorded_line(run_id, project_id, intent_id, decision, "true"),
+                    f"repair extension granted run={run_id} version=2 deadline_at={at(BUDGET + SLICE)}",
+                ]
+        # Only the run at its ceiling was extended.
+        assert [run_id for run_id, *_rest in cases if run_row(run_id)["slices_used"]] == ["run-at-ceiling"]
+
+        # The guard of the grant's UPDATE: a run whose version changed after it was read is refused "changed", and
+        # nothing moves. BEGIN IMMEDIATE makes it unreachable through a post; here the version moves in between.
+        configure_apply()
+        with repair.immediate_transaction() as conn:
+            run = repair.find_run(conn, "run-guard")
+            assert run is not None
+            conn.execute("UPDATE repair_runs SET version = version + 1 WHERE run_id = 'run-guard'")
+            result = repair.apply_step(conn, run, ReviewRequest.model_validate(pinned_review(OPENS + 2)), clock.now)
+        assert result == repair.ApplyResult("apply", marks=(("apply_status", "refused"), ("refused_by", "changed")))
+        assert run_state("run-guard") == (at(BUDGET), 2, 0, "running", None)
+
+
+# P3S10
+@pytest.mark.parametrize("mode", MODES)
+def test_expected_version_required_only_in_apply_mode(
+    mode: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    capture_repair_logs(caplog)
+    with phase3_server(tmp_path, mode) as api:
+        project_id = create_project(api, intents=5)
+        claims = claims_of(project_id, 5)
+        heartbeats(api, claims)
+        for number, (_project, intent_id, worker) in enumerate(claims, start=1):
+            register(api, f"run-{number:04d}", wrapper_body(project_id, intent_id, worker))
+        exit_end(api, "run-0005", exited_seconds_ago=0)
+        keep_alive(api, clock, claims[:4], OPENS + 2)
+        null = pinned_review(OPENS + 2, expected_version=None)
+        absent = {key: value for key, value in pinned_review(OPENS + 2).items() if key != "expected_version"}
+        bodies = {
+            "run-0001": absent,
+            "run-0002": {**null, "decision": "detach"},
+            "run-0003": {**absent, "decision": "continue"},
+            "run-0004": null,
+        }
+        # In either mode, a reviewer_pinned that is not a boolean fails the model: FastAPI's 422, never a 500, also for
+        # an array or an object nested as deep as json.loads reads, which is not echoed (spec 12.3); nothing is written.
+        stored = (table("repair_runs"), table("repair_reviews"), table("intent_issues"))
+        not_a_boolean = {
+            "type": "bool_type",
+            "loc": ["body", "reviewer_pinned"],
+            "msg": "Input should be a valid boolean",
+        }
+        for depth, literal in deep_literals():
+            text = json.dumps({**pinned_review(OPENS + 2), "reviewer_pinned": "__deep__"}).replace(
+                '"__deep__"', literal
+            )
+            response = api.post(
+                "/repair/runs/run-0004/reviews", content=text, headers={**AGENT, "Content-Type": "application/json"}
+            )
+            assert (response.status_code, response.json()) == (422, {"detail": [not_a_boolean]}), depth
+        for value in ("maybe", 2, [True], {"pinned": True}):
+            response = post_review(api, "run-0004", pinned_review(OPENS + 2, reviewer_pinned=value))
+            assert validation_locs(response) == [["body", "reviewer_pinned"]], value
+        assert (table("repair_runs"), table("repair_reviews"), table("intent_issues")) == stored
+        if mode == "shadow":
+            # Phase 2's optional field: every one is recorded, in shadow mode.
+            for run_id, body in bodies.items():
+                answer = recorded(api, run_id, body)
+                assert (answer["mode"], answer["applied"]) == ("shadow", False)
+            return
+
+        # Apply mode: an extend or a detach without the version it decides on is the coded 422 (check 2a), with nothing
+        # written and no refusal line (only a 409 has one); a continue needs none.
+        caplog.clear()
+        stored = (table("repair_runs"), table("repair_reviews"), table("intent_issues"))
+        for run_id in ("run-0001", "run-0002", "run-0004"):
+            detail = coded(post_review(api, run_id, bodies[run_id]), 422, "expected_version_required")
+            assert set(detail) == {"code", "message"}
+        assert (table("repair_runs"), table("repair_reviews"), table("intent_issues")) == stored
+        assert repair_lines(caplog, "repair review") == []
+        answer = recorded(api, "run-0003", bodies["run-0003"])
+        assert (answer["mode"], answer["applied"], answer["review"]["decision"]) == ("apply", False, "continue")
+
+        # Check 2a comes after check 2 and before checks 3 and 6: a replay of a recorded review without the version is
+        # the replay; another review of a reviewed window without it is the 422, not 409 already_reviewed; so is one
+        # of an ended run, not 409 run_ended.
+        first = recorded(api, "run-0001", pinned_review(OPENS + 2))
+        assert first["applied"] is True
+        replay = recorded(api, "run-0001", absent, status=200)
+        assert replay == {**first, "created": False}
+        another = {**absent, "review_id": "rv-another-0123456789"}
+        coded(post_review(api, "run-0001", another), 422, "expected_version_required")
+        coded(post_review(api, "run-0001", {**another, "expected_version": 2}), 409, "already_reviewed")
+        coded(post_review(api, "run-0005", absent), 422, "expected_version_required")
+        coded(post_review(api, "run-0005", pinned_review(OPENS + 2)), 409, "run_ended")
+
+
+# P3S11
+def test_max_extended_runs_holds_under_concurrency(tmp_path: Path, clock: Clock) -> None:
+    with phase3_server(tmp_path, "apply") as api:
+        assert repair_settings.current().max_extended_runs == 2
+        project_id = create_project(api, intents=5)
+        claims = claims_of(project_id, 5)
+        heartbeats(api, claims)
+        runs = [f"run-{number:04d}" for number in range(1, 6)]
+        for run_id, (_project, intent_id, worker) in zip(runs, claims, strict=True):
+            register(api, run_id, wrapper_body(project_id, intent_id, worker))
+        keep_alive(api, clock, claims, OPENS + 2)
+
+        # Five reviews of five runs at once, each one an extend that every other rule grants.
+        start = threading.Barrier(len(runs))
+        answers: dict[str, httpx.Response] = {}
+        lock = threading.Lock()
+
+        def post(run_id: str) -> None:
+            start.wait(timeout=10)
+            response = post_review(api, run_id, pinned_review(OPENS + 2, review_id=f"rv-{run_id}-0123456789"))
+            with lock:
+                answers[run_id] = response
+
+        threads = [threading.Thread(target=post, args=(run_id,)) for run_id in runs]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert sorted(response.status_code for response in answers.values()) == [201] * 5
+        bodies = {run_id: response.json() for run_id, response in answers.items()}
+        granted = sorted(run_id for run_id, body in bodies.items() if body["applied"])
+        assert len(granted) == 2, bodies
+        assert (
+            sorted(refused_by(body) for body in bodies.values() if not body["applied"]) == ["limit_extended_runs"] * 3
+        )
+        # The rows agree: exactly two runs extended, by one slice each.
+        assert [run_id for run_id in runs if run_row(run_id)["slices_used"]] == granted
+        assert [run_state(run_id)[:3] for run_id in granted] == [(at(BUDGET + SLICE), 2, 1)] * 2
+
+
+# P3S12
+@pytest.mark.parametrize("ending", ["lapsed", "superseded", "ended"])
+@pytest.mark.parametrize("run_a", ["same_project", "other_project"])
+def test_extended_runs_hold_a_place_until_their_deadline(run_a: str, ending: str, tmp_path: Path, clock: Clock) -> None:
+    with phase3_server(tmp_path, "apply") as api:
+        assert repair_settings.current().max_extended_runs == 2
+        # Run a is of the project of runs b, c1, c2 and d, or, since the limit counts the extended runs of every
+        # project (spec 4.1, 7.2 rule 6), of another project, whose first intent and worker have the names of run b's,
+        # i001 and w1.
+        if run_a == "same_project":
+            project_id = create_project(api, intents=5)
+            claims = dict(zip(("a", "b", "c1", "c2", "d"), claims_of(project_id, 5), strict=True))
+        else:
+            project_id = create_project(api, intents=4)
+            other_id = create_project(api, intents=1)
+            claims = {
+                "a": claims_of(other_id, 1)[0],
+                **dict(zip(("b", "c1", "c2", "d"), claims_of(project_id, 4), strict=True)),
+            }
+        heartbeats(api, list(claims.values()))
+        alive = dict(claims)
+
+        def keep(until: float) -> None:
+            keep_alive(api, clock, list(alive.values()), until)
+
+        def start(name: str) -> None:
+            project, intent_id, worker = claims[name]
+            register(api, f"run-{name}-0001", wrapper_body(project, intent_id, worker))
+
+        def extend(name: str, elapsed: float = 1352) -> dict[str, Any]:
+            return recorded(api, f"run-{name}-0001", pinned_review(elapsed, review_id=f"rv-{name}-0123456789"))
+
+        # Runs a and b take the two places; while both are open, a third run's extend is refused, also when run b is
+        # the only extended run of its project.
+        for name in ("a", "b", "c1"):
+            start(name)
+        keep(OPENS + 2)
+        assert extend("a")["applied"] and extend("b")["applied"]
+        keep(OPENS + 3)
+        assert refused_by(extend("c1")) == "limit_extended_runs"
+        # Two more runs start now, and run a ends at 1500 s, long before its granted deadline.
+        late = OPENS + 3
+        start("c2")
+        start("d")
+        granted_deadline = BUDGET + SLICE
+        if ending == "lapsed":
+            del alive["a"]  # its claim lapses, and the sweep ends it
+            keep(1500)
+            poll(api)
+        elif ending == "superseded":
+            keep(1500)
+            project, intent_id, worker = claims["a"]
+            register(api, "run-a-0002", wrapper_body(project, intent_id, worker))
+        else:
+            keep(1500)
+            exit_end(api, "run-a-0001", exited_seconds_ago=0)
+        reason = {"lapsed": "claim_lost", "superseded": "superseded", "ended": "dispatcher"}[ending]
+        assert (run_row("run-a-0001")["end_reason"], run_row("run-a-0001")["deadline_at"]) == (
+            reason,
+            at(granted_deadline),
+        )
+        assert run_row("run-a-0001")["ended_at"] is not None and run_row("run-b-0001")["ended_at"] is None
+        # Ended, run a still holds its place, in either project, until 60 s past its granted deadline: the extend of
+        # run c2, 59 s past it, is refused; that of run d, 60 s past it, is granted (run b, open, holds the other
+        # place).
+        keep(granted_deadline + 59)
+        assert refused_by(extend("c2")) == "limit_extended_runs"
+        keep(granted_deadline + 60)
+        answer = extend("d")
+        assert (answer["applied"], answer["issue"]["detail"]["apply_status"]) == (True, "granted")
+        assert run_state("run-d-0001")[:3] == (at(late + BUDGET + SLICE), 2, 1)
+
+
+# P3S13
+def test_the_intent_cap_counts_every_attempt(tmp_path: Path, clock: Clock) -> None:
+    with phase3_server(tmp_path, "apply") as api:
+        configure_apply(max_extended_runs=16)  # the count of extended runs never refuses here
+        assert repair_settings.current().max_extensions_per_intent == 1
+        project_id = create_project(api, intents=3)
+        claims = claims_of(project_id, 3)
+        heartbeats(api, claims)
+        # Another project, whose first intent is i001 too: the cap counts the attempts of one project's intent (spec
+        # 7.2 rule 5).
+        other_id = create_project(api, intents=1)
+        other = claims_of(other_id, 1)
+
+        def attempt(run_id: str, number: int) -> None:
+            _project, intent_id, worker = claims[number - 1]
+            register(api, run_id, wrapper_body(project_id, intent_id, worker))
+
+        def extend(run_id: str, elapsed: float = 1352) -> dict[str, Any]:
+            return recorded(api, run_id, pinned_review(elapsed, review_id=f"rv-{run_id}-0123456789"))
+
+        # The first attempts of i001 and i002 are extended. Then i001's is superseded by its worker's next attempt, and
+        # i002's ended by its /end before its next attempt registers; i003's first attempt starts beside them, and so
+        # does the other project's first attempt of its i001, once this project's i001 has used its extension.
+        attempt("run-x-0001", 1)
+        attempt("run-y-0001", 2)
+        keep_alive(api, clock, claims, OPENS + 2)
+        assert extend("run-x-0001")["applied"] and extend("run-y-0001")["applied"]
+        keep_alive(api, clock, claims, 1500)
+        attempt("run-x-0002", 1)
+        exit_end(api, "run-y-0001", exited_seconds_ago=0)
+        attempt("run-y-0002", 2)
+        attempt("run-z-0001", 3)
+        heartbeats(api, other)
+        register(api, "run-q-0001", wrapper_body(other_id, "i001", "w1"))
+        assert [run_row(run_id)["end_reason"] for run_id in ("run-x-0001", "run-y-0001")] == [
+            "superseded",
+            "dispatcher",
+        ]
+        # Both ended attempts count: the next attempts are refused, and stay as they are.
+        keep_alive(api, clock, claims + other, 1500 + 1352)
+        for run_id in ("run-x-0002", "run-y-0002"):
+            before = run_state(run_id)
+            assert refused_by(extend(run_id)) == "limit_per_intent"
+            assert run_state(run_id) == before
+        # The cap is per intent: i003's attempt is granted.
+        assert extend("run-z-0001")["applied"] is True
+        # And per project: the other project's i001 has a cap of its own, which this project's i001 does not use, so
+        # its attempt is granted, by one slice.
+        assert extend("run-q-0001")["applied"] is True
+        assert run_state("run-q-0001")[:3] == (at(1500 + BUDGET + SLICE), 2, 1)
+        # And it is a sum over every attempt: with a cap of 2, i001's third attempt is granted, its first one counted.
+        configure_apply(max_extended_runs=16, max_extensions_per_intent=2)
+        keep_alive(api, clock, claims + other, 3000)
+        attempt("run-x-0003", 1)
+        keep_alive(api, clock, claims + other, 3000 + 1352)
+        assert extend("run-x-0003")["applied"] is True
+        assert [run_row(run_id)["slices_used"] for run_id in ("run-x-0001", "run-x-0002", "run-x-0003")] == [1, 0, 1]
+
+
+# --------------------------------------------------------------------------- P3S21: SV36's reviews in apply mode
+
+
+# P3S21
+def test_only_an_extend_changes_a_run_in_apply_mode(tmp_path: Path, clock: Clock) -> None:
+    with phase3_server(tmp_path, "apply") as api:
+        project_id = create_project(api, intents=3)
+        claims = claims_of(project_id, 3)
+        heartbeats(api, claims)
+        for number, (_project, intent_id, worker) in enumerate(claims, start=1):
+            register(api, f"run-000{number}", wrapper_body(project_id, intent_id, worker))
+        keep_alive(api, clock, claims, 1352)
+        poll(api)
+
+        for run_id, decision in (("run-0001", "extend"), ("run-0002", "detach"), ("run-0003", "continue")):
+            before_row = run_row(run_id)
+            before = run_detail(api, run_id)
+            assert before["window"]["review_status"] == "open"
+            answer = recorded(api, run_id, pinned_review(1352, decision=decision, review_id=f"rv-{decision}-00000001"))
+            after = run_detail(api, run_id)
+            after_row = run_row(run_id)
+            assert [item["decision"] for item in after["reviews"]] == [decision]
+            assert ("slice_seconds" in answer["issue"]["detail"]) == (decision == "extend")
+            if decision == "extend":
+                # Only the extend changes its run, as P3S8 says: one slice, one version, one slice used.
+                assert (answer["mode"], answer["applied"], answer["issue"]["detail"]["apply_status"]) == (
+                    "apply",
+                    True,
+                    "granted",
+                )
+                changed = {key for key in before if before[key] != after[key]}
+                assert changed == {
+                    "reviews",
+                    "updated_at",
+                    "window",
+                    "deadline_at",
+                    "version",
+                    "slices_used",
+                    "remaining_seconds",
+                }
+                assert (after["deadline_at"], after["version"], after["slices_used"]) == (at(BUDGET + SLICE), 2, 1)
+                assert after["window"] == window_of(
+                    BUDGET, SLICE, 10, number=2, reviewable=False, status="not_reviewable"
+                )
+                for key in ("state", "ended_at", "budget_seconds", "started_at", "ceiling_seconds", "applied_version"):
+                    assert after_row[key] == before_row[key], (run_id, key)
+            else:
+                # The detach is refused, Phase 4's; the continue applies nothing. Neither changes its run.
+                status = (answer["issue"]["detail"].get("apply_status"), answer["issue"]["detail"].get("refused_by"))
+                assert status == {"detach": ("refused", "detach_not_enabled"), "continue": (None, None)}[decision]
+                assert (answer["mode"], answer["applied"], answer["issue"]["detail"]["applied"]) == (
+                    "apply",
+                    False,
+                    False,
+                )
+                assert {key for key in before if before[key] != after[key]} == {"reviews", "updated_at", "window"}
+                assert {**before["window"], "review_status": "reviewed"} == after["window"]
+                for key in (
+                    "deadline_at",
+                    "version",
+                    "slices_used",
+                    "state",
+                    "ended_at",
+                    "budget_seconds",
+                    "started_at",
+                ):
+                    assert after_row[key] == before_row[key], (run_id, key)
+
+        # The answers the dispatcher gets later carry each run's deadline and version: the extended one's new ones.
+        keep_alive(api, clock, claims, BUDGET)
+        clock.to(BUDGET + 1)
+        for run_id, expected in (
+            ("run-0001", (at(BUDGET + SLICE), 2, 1)),
+            ("run-0002", (at(BUDGET), 1, 0)),
+            ("run-0003", (at(BUDGET), 1, 0)),
+        ):
+            ended = exit_end(api, run_id, exited_seconds_ago=1.0, timed_out=True, returncode=124)
+            assert (ended["deadline_at"], ended["version"], ended["slices_used"]) == expected, run_id
+            assert ended["end_reason"] == "dispatcher"
+
+
+# --------------------------------------------------------------------------- what issues carry (spec 8): P3S19, P3S20
+
+TOKEN_VARIABLES = {"CAIRN_REPAIR_AGENT_TOKEN": AGENT_TOKEN, "CAIRN_REPAIR_DISPATCHER_TOKEN": DISPATCHER_TOKEN}
+# The owner-code variables of a start (spec 4.2), and apply mode with the code ready.
+WITH_CODE = {repair_owner.HASH_VARIABLE: OWNER_HASH_LINE}
+APPLY_WITH_CODE = {**WITH_CODE, repair_settings.APPLY_VARIABLE: "1"}
+EMPTY_FILE_VARIABLE = {repair_owner.HASH_FILE_VARIABLE: ""}
+MALFORMED_HASH = {repair_owner.HASH_VARIABLE: "not-a-hash-line"}
+# Apply mode's start-up line with the default slice and limits (spec 4.1, 13).
+APPLY_ON_LINE = (
+    "repair apply mode on slice=900s max_extensions_per_run=1 max_extended_runs=2 max_extensions_per_intent=1"
+)
+# Statements that write or open a write transaction.
+WRITING = re.compile(r"\s*(BEGIN\s+(IMMEDIATE|EXCLUSIVE)|INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)
+END_STAMP_KEYS = ("run_ended_at", "end_reason", "outcome")
+# A review whose texts are longer than their display copies (spec 4.5 of Phase 2, 7.9).
+LONG_TEXTS = {
+    "decision": "continue",
+    "reason": "The extraction is slow but it keeps advancing through the image. " * 8,
+    "evidence": ["E1 " + "x" * 260, "E2 second partition", "E3 third", "E4 fourth", "E5 fifth"],
+    "next_step": "List the extracted tree, then " + "y" * 230,
+    "model": "test-model-with-a-long-name-" + "z" * 50,
+}
+
+
+def restart(path: Path, monkeypatch: pytest.MonkeyPatch, environment: dict[str, str]) -> None:
+    """Prepare a start of the app on the database file `path`, as a restart: nothing in memory, and a server
+    environment of both role tokens and `environment` alone, which the lifespan reads (spec 4.1, 4.2, 8.2).
+    """
+    repair.reset_memory()
+    repair_auth.reset()
+    for name in list(os.environ):
+        if name.startswith("CAIRN_REPAIR_"):
+            monkeypatch.delenv(name)
+    for name, value in {**TOKEN_VARIABLES, **environment}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(db, "_db_path", None)
+    db.configure(path)
+
+
+def switched_on_project(client: TestClient, intents: int) -> str:
+    """A project with Repair on and its open intents, for a server whose owner code is unusable, where the switch and
+    a create with Repair answer 503 (spec 4.4): created with Repair off, then switched on in its row.
+    """
+    response = client.post(
+        "/projects", json={"title": "t", "origin": "start", "goal": "finish", "bootstrap_enabled": False}
+    )
+    assert response.status_code == 201, response.text
+    project_id = response.json()["project"]["id"]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE projects SET repair_enabled = 1 WHERE id = ?", (project_id,))
+    for number in range(1, intents + 1):
+        response = client.post(
+            f"/projects/{project_id}/intents",
+            json={"from": ["origin"], "description": f"investigate {number}", "creator": "reasoner", "worker": None},
+        )
+        assert response.status_code == 201, response.text
+    return project_id
+
+
+def review_issues() -> dict[int, dict[str, Any]]:
+    """Every repair_review issue's detail, by issue id, as stored."""
+    return {row["id"]: json.loads(row["detail_json"]) for row in table("intent_issues", "WHERE kind = 'repair_review'")}
+
+
+def review_issue_of(run_id: str) -> dict[str, Any]:
+    """The detail of the run's one repair_review issue."""
+    details = [json.loads(row["detail_json"]) for row in table("intent_issues", "WHERE run_id = ?", (run_id,))]
+    assert len(details) == 1, details
+    return details[0]
+
+
+def hidden(detail: dict[str, Any]) -> bool:
+    """Whether an issue's detail is the decision-level one: no owner-only key, and marked texts_hidden."""
+    return not set(OWNER_ONLY_KEYS) & set(detail) and detail.get("texts_hidden") is True
+
+
+def with_owner_texts(detail: dict[str, Any], texts: dict[str, Any]) -> dict[str, Any]:
+    """A hidden detail as Phase 2's issue holds it: the owner-only keys right after slices_used, no mark."""
+    restored: dict[str, Any] = {}
+    for key, value in detail.items():
+        if key != "texts_hidden":
+            restored[key] = value
+        if key == "slices_used":
+            restored.update(texts)
+    return restored
+
+
+def repair_issues_in(intents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The repair_review issues of the intents of an answer."""
+    return [issue for intent in intents for issue in intent["issues"] if issue["kind"] == "repair_review"]
+
+
+def no_repair_record(caplog: pytest.LogCaptureFixture) -> bool:
+    return [record for record in caplog.records if record.name == "cairn.server.repair"] == []
+
+
+def _phase2_issues(
+    path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> tuple[str, dict[str, int], dict[int, dict[str, Any]]]:
+    """A database with Phase 2's issues, written by a start without an owner code (Phase 2's state): four runs of one
+    project, an extend, a review with long texts, an automatic continue, and one the sweep records as not reviewed;
+    the extend's run ended. Returns the project, the issue id of each run, and each issue's detail.
+    """
+    restart(path, monkeypatch, {})
+    with TestClient(app) as api:
+        project_id = create_project(api, intents=6)
+        claims = claims_of(project_id, 6)
+        heartbeats(api, claims)
+        runs = ["run-extend", "run-long-texts", "run-not-reviewed", "run-fallback"]
+        for run_id, (_project, intent_id, worker) in zip(runs, claims, strict=False):
+            register(api, run_id, run_body(project_id, intent_id, worker))
+        keep_alive(api, clock, claims, OPENS + 2)
+        for run_id, body in (
+            ("run-extend", review_body(OPENS + 2)),
+            ("run-long-texts", review_body(OPENS + 2, **LONG_TEXTS)),
+            (
+                "run-fallback",
+                review_body(OPENS + 2, decision="continue", fallback="model_timeout", reason="automatic", model=None),
+            ),
+        ):
+            answer = recorded(api, run_id, body)
+            assert (answer["mode"], answer["applied"]) == ("shadow", False)
+        keep_alive(api, clock, claims, ACCEPT_UNTIL)
+        poll(api)
+        exit_end(api, "run-extend", exited_seconds_ago=0)
+        details = review_issues()
+        issue_ids = {row["run_id"]: row["id"] for row in table("intent_issues", "WHERE kind = 'repair_review'")}
+        assert set(issue_ids) == set(runs)
+        # Without an owner code: Phase 2's keys, the texts in the issue.
+        not_reviewed = details[issue_ids["run-not-reviewed"]]
+        assert not_reviewed["display_truncated"] is False and "texts_hidden" not in not_reviewed
+        long_texts = details[issue_ids["run-long-texts"]]
+        assert long_texts["display_truncated"] is True and len(long_texts["reason"]) == 400
+        for run_id in ("run-extend", "run-long-texts", "run-fallback"):
+            assert set(OWNER_ONLY_KEYS) <= set(details[issue_ids[run_id]]) and not hidden(details[issue_ids[run_id]])
+        assert details[issue_ids["run-extend"]]["end_reason"] == "dispatcher"
+        shown = repair_issues_in(api.get(f"/projects/{project_id}").json()["intents"])
+        assert {issue["id"]: issue["detail"] for issue in shown} == details
+    return project_id, issue_ids, details
+
+
+def _texts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock, caplog: pytest.LogCaptureFixture) -> None:
+    path = tmp_path / "issues.db"
+    project_id, issue_ids, phase2 = _phase2_issues(path, monkeypatch, clock)
+    phase2_reviews = table("repair_reviews")
+
+    # A start with the owner code, in apply mode: the lifespan hides the texts of every issue, in one transaction, and
+    # marks it; the full texts stay in repair_reviews.
+    caplog.clear()
+    restart(path, monkeypatch, APPLY_WITH_CODE)
+    with TestClient(app) as api:
+        assert repair_settings.current().apply_mode
+        assert records(caplog, "cairn.server.repair") == [
+            (logging.INFO, APPLY_ON_LINE),
+            (logging.INFO, "repair issue texts hidden count=4"),
+        ]
+        details = review_issues()
+        for issue_id, before in phase2.items():
+            assert details[issue_id] == {
+                **{key: value for key, value in before.items() if key not in OWNER_ONLY_KEYS},
+                "texts_hidden": True,
+            }
+        assert {row["updated_at"] for row in table("intent_issues", "WHERE kind = 'repair_review'")} == {
+            at(ACCEPT_UNTIL)
+        }
+        assert table("repair_reviews") == phase2_reviews
+        # Every existing answer that carries issues has the decision only: the project, a heartbeat's reply, a
+        # release's and a conclude's.
+        project = api.get(f"/projects/{project_id}").json()
+        assert all(hidden(issue["detail"]) for issue in repair_issues_in(project["intents"]))
+        assert len(repair_issues_in(project["intents"])) == 4
+        replies = [
+            api.post(f"/projects/{project_id}/intents/i002/heartbeat", json={"worker": "w2"}),
+            api.post(f"/projects/{project_id}/intents/i004/release", json={"worker": "w4"}),
+        ]
+        concluded = api.post(
+            f"/projects/{project_id}/intents/i003/conclude", json={"worker": "w3", "description": "a fact"}
+        )
+        for response in [*replies, concluded]:
+            assert response.status_code == 200, response.text
+        intents = [reply.json() for reply in replies] + [concluded.json()["intent"]]
+        assert [len(repair_issues_in([intent])) for intent in intents] == [1, 1, 1]
+        assert all(hidden(issue["detail"]) for issue in repair_issues_in(intents))
+
+        # New issues keep the decision only: an agent review, granted, and the server's not-reviewed record, which
+        # carries apply mode's mode.
+        new_claims = claims_of(project_id, 6)[4:]
+        heartbeats(api, new_claims)
+        later = ACCEPT_UNTIL
+        register(api, "run-granted", wrapper_body(project_id, "i005", "w5", started_seconds_ago=0))
+        register(api, "run-apply-not-reviewed", wrapper_body(project_id, "i006", "w6", started_seconds_ago=0))
+        keep_alive(api, clock, new_claims, later + OPENS + 2)
+        answer = recorded(api, "run-granted", pinned_review(OPENS + 2))
+        assert answer["issue"]["detail"] == {
+            "decision": "extend",
+            "mode": "apply",
+            "applied": True,
+            **review_timing(OPENS + 2, start=later),
+            "slice_seconds": SLICE,
+            **granted_marks(start=later),
+            "texts_hidden": True,
+        }
+        keep_alive(api, clock, new_claims, later + ACCEPT_UNTIL)
+        poll(api)
+        record = review_issue_of("run-apply-not-reviewed")
+        assert record == {
+            "decision": "not_reviewed",
+            "mode": "apply",
+            "applied": False,
+            **review_timing(ACCEPT_UNTIL, start=later),
+            "why": "agent_not_seen",
+            "agent_last_seen_at": None,
+            "run_ended": False,
+            "texts_hidden": True,
+        }
+        # Its stored record keeps display_truncated, as Phase 2's.
+        stored_record = json.loads(table("repair_reviews", "WHERE run_id = 'run-apply-not-reviewed'")[0]["detail_json"])
+        assert stored_record == {
+            **{key: value for key, value in record.items() if key != "texts_hidden"},
+            "display_truncated": False,
+        }
+        for row in table("intent_issues", "WHERE kind = 'repair_review'"):
+            issue_ids.setdefault(row["run_id"], row["id"])
+    marked = review_issues()
+    assert all(hidden(detail) for detail in marked.values()) and len(marked) == 6
+
+    # Idempotent: a start with the code again changes no row.
+    caplog.clear()
+    rows = (table("intent_issues"), table("repair_reviews"), table("repair_runs"))
+    restart(path, monkeypatch, APPLY_WITH_CODE)
+    with TestClient(app):
+        assert records(caplog, "cairn.server.repair") == [
+            (logging.INFO, APPLY_ON_LINE),
+            (logging.INFO, "repair issue texts hidden count=0"),
+        ]
+    assert (table("intent_issues"), table("repair_reviews"), table("repair_runs")) == rows
+
+    # A start with neither owner-code variable: every marked issue gets its display copies back, equal to Phase 2's
+    # issue for the same review, in Phase 2's key order, and loses its mark, with one WARNING.
+    clock.to(clock.elapsed + 60)
+    caplog.clear()
+    restart(path, monkeypatch, {})
+    with TestClient(app) as api:
+        assert records(caplog, "cairn.server.repair") == [(logging.WARNING, "repair issue texts restored count=6")]
+        restored = review_issues()
+        for run_id in ("run-extend", "run-long-texts", "run-not-reviewed", "run-fallback"):
+            issue_id = issue_ids[run_id]
+            stamps = {key: marked[issue_id][key] for key in END_STAMP_KEYS if key in marked[issue_id]}
+            assert list(restored[issue_id].items()) == list({**phase2[issue_id], **stamps}.items()), run_id
+        assert restored[issue_ids["run-granted"]] == with_owner_texts(marked[issue_ids["run-granted"]], SHOWN_TEXTS)
+        assert restored[issue_ids["run-apply-not-reviewed"]] == with_owner_texts(
+            marked[issue_ids["run-apply-not-reviewed"]], {"display_truncated": False}
+        )
+        assert {row["updated_at"] for row in table("intent_issues", "WHERE kind = 'repair_review'")} == {
+            at(clock.elapsed)
+        }
+        shown = repair_issues_in(api.get(f"/projects/{project_id}").json()["intents"])
+        assert {issue["id"]: issue["detail"] for issue in shown} == restored
+
+    # Idempotent, and with nothing marked a start writes nothing and logs nothing (P3M47).
+    _start_writes_nothing(path, monkeypatch, caplog)
+    restored_rows = table("intent_issues")
+
+    # A later start with the code hides them again, as they were; and a start without one restores them again.
+    caplog.clear()
+    restart(path, monkeypatch, WITH_CODE)
+    with TestClient(app):
+        assert records(caplog, "cairn.server.repair") == [(logging.INFO, "repair issue texts hidden count=6")]
+    assert review_issues() == marked
+    caplog.clear()
+    restart(path, monkeypatch, {})
+    with TestClient(app):
+        assert records(caplog, "cairn.server.repair") == [(logging.WARNING, "repair issue texts restored count=6")]
+    assert [json.loads(row["detail_json"]) for row in table("intent_issues")] == [
+        json.loads(row["detail_json"]) for row in restored_rows
+    ]
+
+    # A start with CAIRN_REPAIR_OWNER_CODE_HASH_FILE present and empty: the code is unusable, never absent, so it
+    # hides the texts as a start with a code does, and restores nothing (P3M63).
+    caplog.clear()
+    restart(path, monkeypatch, EMPTY_FILE_VARIABLE)
+    with TestClient(app):
+        assert repair_owner.state() == "unusable"
+        assert records(caplog, "cairn.server.repair") == [
+            (logging.WARNING, "repair owner code rejected reason=empty"),
+            (logging.INFO, "repair issue texts hidden count=6"),
+        ]
+    assert review_issues() == marked
+    # Again: it restores nothing, logs no restore line and keeps every mark.
+    caplog.clear()
+    rows = (table("intent_issues"), table("repair_reviews"))
+    restart(path, monkeypatch, EMPTY_FILE_VARIABLE)
+    with TestClient(app):
+        assert records(caplog, "cairn.server.repair") == [
+            (logging.WARNING, "repair owner code rejected reason=empty"),
+            (logging.INFO, "repair issue texts hidden count=0"),
+        ]
+    assert (table("intent_issues"), table("repair_reviews")) == rows
+
+
+def _start_writes_nothing(path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """A start with neither owner-code variable on a database whose issues none is marked: it opens no write
+    transaction, changes no row or updated_at, and logs no record of cairn.server.repair at any level.
+    """
+    assert not [detail for detail in review_issues().values() if detail.get("texts_hidden")]
+    restart(path, monkeypatch, {})
+    rows = {name: table(name) for name in ("intent_issues", "repair_reviews", "repair_runs", "projects", "intents")}
+    caplog.clear()
+    with traced_sql(monkeypatch) as statements, TestClient(app):
+        pass
+    assert statements, "the start read nothing"
+    assert [statement for statement in statements if WRITING.match(statement)] == []
+    assert {name: table(name) for name in rows} == rows
+    assert no_repair_record(caplog)
+
+
+def _unusable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock) -> None:
+    # While the owner code is unusable, in shadow mode (spec 4.1), new issues keep only the decision too: an agent
+    # review and the server's not-reviewed record (P3M66).
+    for number, environment in enumerate(
+        ({**EMPTY_FILE_VARIABLE, repair_settings.APPLY_VARIABLE: "1"}, MALFORMED_HASH), start=1
+    ):
+        restart(tmp_path / f"unusable-{number}.db", monkeypatch, environment)
+        with TestClient(app) as api:
+            assert (repair_owner.state(), repair_settings.current().shadow) == ("unusable", True)
+            start = clock.elapsed
+            project_id = switched_on_project(api, intents=2)
+            claims = claims_of(project_id, 2)
+            heartbeats(api, claims)
+            register(api, f"run-review-{number:04d}", run_body(project_id, "i001", "w1", started_seconds_ago=0))
+            register(api, f"run-record-{number:04d}", run_body(project_id, "i002", "w2", started_seconds_ago=0))
+            keep_alive(api, clock, claims, start + OPENS + 2)
+            answer = recorded(api, f"run-review-{number:04d}", review_body(OPENS + 2))
+            assert (answer["mode"], answer["applied"]) == ("shadow", False)
+            assert answer["issue"]["detail"] == {
+                "decision": "extend",
+                "mode": "shadow",
+                "applied": False,
+                **review_timing(OPENS + 2, start=start),
+                "slice_seconds": SLICE,
+                "texts_hidden": True,
+            }
+            keep_alive(api, clock, claims, start + ACCEPT_UNTIL)
+            poll(api)
+            record = review_issue_of(f"run-record-{number:04d}")
+            assert hidden(record) and record["mode"] == "shadow" and record["decision"] == "not_reviewed"
+            assert set(record) == {
+                "decision",
+                "mode",
+                "applied",
+                "window",
+                "run_started_at",
+                "elapsed_seconds",
+                "budget_seconds",
+                "window_seconds",
+                "deadline_at",
+                "slices_used",
+                "why",
+                "agent_last_seen_at",
+                "run_ended",
+                "texts_hidden",
+            }
+            # The full texts are in the stored review, as always.
+            assert {key: stored_review(f"run-review-{number:04d}")[key] for key in STORED_TEXTS} == STORED_TEXTS
+            # And GET /projects/{id} shows the decision only.
+            shown = repair_issues_in(api.get(f"/projects/{project_id}").json()["intents"])
+            assert len(shown) == 2 and all(hidden(issue["detail"]) for issue in shown)
+
+
+def _malformed_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "malformed.db"
+    _project_id, issue_ids, phase2 = _phase2_issues(path, monkeypatch, clock)
+    restart(path, monkeypatch, WITH_CODE)
+    with TestClient(app):
+        pass
+    marked = review_issues()
+    # Two stored details that _loads_object cannot read: text that is not JSON, and JSON that is not an object.
+    with db.get_conn() as conn:
+        conn.execute("UPDATE repair_reviews SET detail_json = '{not json' WHERE run_id = 'run-extend'")
+        conn.execute("UPDATE repair_reviews SET detail_json = '[\"a list\"]' WHERE run_id = 'run-fallback'")
+    # A minute later, so that an issue the restore writes shows it in its updated_at.
+    clock.to(clock.elapsed + 60)
+    caplog.clear()
+    restart(path, monkeypatch, {})
+    with TestClient(app):
+        assert records(caplog, "cairn.server.repair") == [(logging.WARNING, "repair issue texts restored count=2")]
+    restored = review_issues()
+    rows = {row["id"]: row for row in table("intent_issues", "WHERE kind = 'repair_review'")}
+    for run_id in ("run-extend", "run-fallback"):
+        issue_id = issue_ids[run_id]
+        assert restored[issue_id] == marked[issue_id] and hidden(restored[issue_id]), run_id
+        assert rows[issue_id]["updated_at"] == at(ACCEPT_UNTIL)  # left as it is: the hiding start's time
+    for run_id in ("run-long-texts", "run-not-reviewed"):
+        assert restored[issue_ids[run_id]] == phase2[issue_ids[run_id]], run_id
+        assert rows[issue_ids[run_id]]["updated_at"] == at(clock.elapsed)  # restored at this start
+
+    # Another start with neither variable: two issues are still marked, but neither can be restored, so it restores
+    # nothing, logs no record of cairn.server.repair at any level (no restore line with a count of 0), and changes no
+    # row, updated_at included (spec 8.2, 13).
+    clock.to(clock.elapsed + 60)
+    restart(path, monkeypatch, {})
+    before = {name: table(name) for name in ("intent_issues", "repair_reviews", "repair_runs")}
+    caplog.clear()
+    with TestClient(app):
+        pass
+    assert no_repair_record(caplog)
+    assert {name: table(name) for name in before} == before
+    still = review_issues()
+    for run_id in ("run-extend", "run-fallback"):
+        issue_id = issue_ids[run_id]
+        assert still[issue_id] == marked[issue_id] and hidden(still[issue_id]), run_id
+
+
+def _never_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A database that never had an owner code: a start with neither variable writes nothing and logs nothing.
+    path = tmp_path / "never.db"
+    _phase2_issues(path, monkeypatch, clock)
+    _start_writes_nothing(path, monkeypatch, caplog)
+
+
+# P3S19
+@pytest.mark.parametrize("part", ["texts", "unusable", "malformed_detail", "never_configured"])
+def test_issues_hold_only_the_decision_with_an_owner_code(
+    part: str, tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture_repair_logs(caplog)
+    if part == "texts":
+        _texts(tmp_path, monkeypatch, clock, caplog)
+    elif part == "unusable":
+        _unusable(tmp_path, monkeypatch, clock)
+    elif part == "malformed_detail":
+        _malformed_detail(tmp_path, monkeypatch, clock, caplog)
+    else:
+        _never_configured(tmp_path, monkeypatch, clock, caplog)
+
+
+# The keys of one review in the owner's details, in their order (spec 7.9).
+DETAILS_KEYS = [
+    "issue_id",
+    "run_id",
+    "intent_id",
+    "window",
+    "decision",
+    "created_at",
+    "reason",
+    "evidence",
+    "next_step",
+    "fallback",
+    "model",
+    "display_truncated",
+]
+
+
+def details(client: TestClient, project_id: str, headers: dict[str, str] | None = None) -> httpx.Response:
+    return client.get(f"/projects/{project_id}/repair/reviews", headers=OWNER if headers is None else headers)
+
+
+# P3S20
+def test_review_details_for_the_owner(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    capture_repair_logs(caplog)
+    path = tmp_path / "details.db"
+    # Phase 2's issues of four reviews of project P, recorded one after another, and one of project Q.
+    restart(path, monkeypatch, {})
+    with TestClient(app) as api:
+        project_p, project_q = create_project(api, intents=5), create_project(api, intents=1)
+        claims = claims_of(project_p, 5) + claims_of(project_q, 1)
+        heartbeats(api, claims)
+        runs = ["run-p-extend", "run-p-long", "run-p-not-reviewed", "run-p-fallback", "run-p-detach", "run-q-extend"]
+        for run_id, (project_id, intent_id, worker) in zip(runs, claims, strict=True):
+            register(api, run_id, run_body(project_id, intent_id, worker))
+        bodies = {
+            "run-p-extend": review_body(OPENS + 2),
+            "run-p-long": review_body(OPENS + 2, **LONG_TEXTS),
+            "run-p-fallback": review_body(
+                OPENS + 2, decision="continue", fallback="transcript_unreadable", reason="automatic", model=None
+            ),
+            "run-p-detach": review_body(OPENS + 2, decision="detach", evidence=[], next_step=None),
+            "run-q-extend": review_body(OPENS + 2, reason="another project's reason"),
+        }
+        for step, (run_id, body) in enumerate(bodies.items(), start=2):
+            keep_alive(api, clock, claims, OPENS + step)
+            recorded(api, run_id, body)
+        keep_alive(api, clock, claims, ACCEPT_UNTIL)
+        poll(api)
+        phase2 = {
+            issue["run_id"]: issue for issue in repair_issues_in(api.get(f"/projects/{project_p}").json()["intents"])
+        }
+        assert set(phase2) == {"run-p-extend", "run-p-long", "run-p-not-reviewed", "run-p-fallback", "run-p-detach"}
+
+    # A start with the owner code: the issues hold the decision only, and the details serve the texts.
+    restart(path, monkeypatch, APPLY_WITH_CODE)
+    with TestClient(app) as api:
+        # The owner code only (spec 4.4): without it, or with another, nothing is read.
+        assert (details(api, project_p, {}).status_code, details(api, project_p, {}).json()) == (
+            401,
+            {"detail": "Owner code required"},
+        )
+        wrong = details(api, project_p, {repair_owner.OWNER_HEADER: "a-wrong-owner-code-not-a-secret"})
+        assert (wrong.status_code, wrong.json()) == (401, {"detail": "Owner code not accepted"})
+        # An unknown project: 404, once the code has passed.
+        unknown = details(api, "proj_999")
+        assert (unknown.status_code, unknown.json()) == (404, {"detail": "Project not found"})
+
+        response = details(api, project_p)
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        assert ReviewDetailsResponse.model_validate(answer).model_dump() == answer
+        reviews = answer["reviews"]
+        # The project's agent reviews, newest first: never the server's not-reviewed record, never another project's.
+        assert [review["run_id"] for review in reviews] == [
+            "run-p-detach",
+            "run-p-fallback",
+            "run-p-long",
+            "run-p-extend",
+        ]
+        for review in reviews:
+            assert list(review) == DETAILS_KEYS
+            issue = phase2[review["run_id"]]
+            # The display copies equal Phase 2's issue copies for the same review.
+            assert {key: review[key] for key in OWNER_ONLY_KEYS} == {
+                key: issue["detail"][key] for key in OWNER_ONLY_KEYS
+            }
+            assert (review["issue_id"], review["window"], review["decision"], review["created_at"]) == (
+                issue["id"],
+                1,
+                issue["detail"]["decision"],
+                issue["created_at"],
+            )
+            assert review["intent_id"] == run_row(review["run_id"])["intent_id"]
+        long_review = reviews[2]
+        assert long_review["display_truncated"] is True and len(long_review["reason"]) == 400
+        assert len(long_review["evidence"]) == 4 and len(long_review["evidence"][0]) == 200
+        assert reviews[1]["fallback"] == "transcript_unreadable" and reviews[1]["model"] is None
+        # Never the digest or the raw output, which stay behind the agent token.
+        for text in (
+            "<the digest the model saw>",
+            hashlib.sha256(b"<the digest the model saw>").hexdigest(),
+            '{\\"decision\\"',
+        ):
+            assert text not in response.text
+        # Another project's reviews are its own.
+        other = details(api, project_q).json()["reviews"]
+        assert [(review["run_id"], review["reason"]) for review in other] == [
+            ("run-q-extend", "another project's reason")
+        ]
+
+        # A stored detail that cannot be read, or whose texts have the wrong types, gives empty texts, not a 500.
+        with db.get_conn() as conn:
+            conn.execute("UPDATE repair_reviews SET detail_json = '{not json' WHERE run_id = 'run-p-extend'")
+            conn.execute(
+                "UPDATE repair_reviews SET detail_json = ? WHERE run_id = 'run-p-long'",
+                (json.dumps({"reason": 5, "evidence": "not a list", "next_step": ["x"], "fallback": 1, "model": {}}),),
+            )
+        empty = {
+            "reason": "",
+            "evidence": [],
+            "next_step": None,
+            "fallback": None,
+            "model": None,
+            "display_truncated": False,
+        }
+        broken = {review["run_id"]: review for review in details(api, project_p).json()["reviews"]}
+        for run_id in ("run-p-extend", "run-p-long"):
+            assert {key: broken[run_id][key] for key in OWNER_ONLY_KEYS} == empty, run_id
+            assert broken[run_id]["decision"] == phase2[run_id]["detail"]["decision"]
+        assert {key: broken["run-p-fallback"][key] for key in OWNER_ONLY_KEYS} == {
+            key: phase2["run-p-fallback"]["detail"][key] for key in OWNER_ONLY_KEYS
+        }
+        # The read writes nothing and logs nothing.
+        caplog.clear()
+        rows = (table("repair_reviews"), table("intent_issues"), table("repair_runs"))
+        details(api, project_p)
+        assert (table("repair_reviews"), table("intent_issues"), table("repair_runs")) == rows
+        assert no_repair_record(caplog)
+
+
+# --------------------------------------------------------------------------- P3S22: shadow mode against Phase 2
+
+# The server half of P3X1 (spec 2.2, 17), run by each tree in a process of its own: the existing-endpoint script
+# (test_repair_server_script.py) with its clock, then, on a second database with a clock that moves only when the
+# script moves it, the repair calls of runs of the four CLIs through DS5's endings as the dispatcher reports them
+# (register, the session id, the exit report and the outcome), the agent's polls, reads and reviews of every decision,
+# its refusals, and the sweep's records and endings. It writes every answer, every log record of the server's loggers
+# and every row of both databases. The environment holds both role tokens and CAIRN_REPAIR_SLICE_SECONDS=600, which
+# the base ignores, and no owner code.
+SHADOW_SERVER = r"""
+import importlib.util
+import json
+import logging
+import os
+import sqlite3
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+out, script_file, work = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("test_repair_server_script", script_file)
+script = importlib.util.module_from_spec(spec)
+sys.modules["test_repair_server_script"] = script
+spec.loader.exec_module(script)
+
+from fastapi.testclient import TestClient
+
+import cairn
+from cairn.server import db, repair_auth, services
+from cairn.server.app import app
+
+records = []
+
+
+class Collect(logging.Handler):
+    def emit(self, record):
+        records.append([record.name, record.levelname, record.getMessage()])
+
+
+logger = logging.getLogger("cairn")
+logger.setLevel(logging.DEBUG)
+logger.addHandler(Collect(logging.DEBUG))
+original = services.utcnow
+clocked = [m for n, m in list(sys.modules.items()) if n.startswith("cairn.server") and getattr(m, "utcnow", None) is original]
+calls = []
+AGENT = {repair_auth.AUTH_HEADER: os.environ["CAIRN_REPAIR_AGENT_TOKEN"]}
+DISPATCHER = {repair_auth.AUTH_HEADER: os.environ["CAIRN_REPAIR_DISPATCHER_TOKEN"]}
+
+
+def call(client, label, method, path, body=None, headers=None, raw=None):
+    if raw is not None:
+        response = client.request(method, path, content=raw, headers={"Content-Type": "application/json"})
+    else:
+        response = client.request(method, path, json=body, headers=headers or {})
+    calls.append([label, response.status_code, response.text])
+    return response
+
+
+# 1. The existing-endpoint script, with its clock (one second later at every reading).
+clock = script.FakeClock(script.SCRIPT_CLOCK_START)
+for module in clocked:
+    module.utcnow = clock
+db.configure(Path(work) / "script.db")
+with TestClient(app) as client:
+    for step in script.SCRIPT:
+        if isinstance(step, script.Advance):
+            clock.advance(step.seconds)
+            continue
+        call(client, "script", step.method, step.path, step.body, raw=step.raw)
+
+
+# 2. The repair calls, on another database, with a clock that moves only when the script moves it.
+START = datetime(2026, 11, 14, 10, 0, 0, tzinfo=UTC)
+
+
+class Frozen:
+    def __init__(self):
+        self.now = START
+
+    def __call__(self):
+        return self.now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def to(self, seconds):
+        assert START + timedelta(seconds=seconds) >= self.now
+        self.now = START + timedelta(seconds=seconds)
+
+
+frozen = Frozen()
+for module in clocked:
+    module.utcnow = frozen
+db._db_path = None
+db.configure(Path(work) / "repair.db")
+ENDINGS = {
+    "success": ({"timed_out": False, "cancelled": False, "returncode": 0}, "success"),
+    "parse-failed": ({"timed_out": False, "cancelled": False, "returncode": 0}, "success"),
+    "timeout": ({"timed_out": True, "cancelled": False, "returncode": 124}, "success"),
+    "timeout-fails": ({"timed_out": True, "cancelled": False, "returncode": 124}, "failed"),
+    "command-failed": ({"timed_out": False, "cancelled": False, "returncode": 2}, "failed"),
+    "rejected": ({"timed_out": False, "cancelled": False, "returncode": 0}, "rejected"),
+    "cancelled": ({"timed_out": False, "cancelled": True, "returncode": -15}, "cancelled"),
+}
+CLIS = ("claudecode", "codex", "pi", "mock")
+SESSION = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5{}"
+
+
+def register_body(project, intent, worker, cli="codex", execution="container", session=None, budget=1800):
+    return {
+        "project_id": project,
+        "intent_id": intent,
+        "worker": worker,
+        "cli_type": cli,
+        "execution": execution,
+        "budget_seconds": budget,
+        "session_id": session,
+        "started_seconds_ago": 0.012,
+        "locator": {"container": "cairn-dispatch-" + project, "prompt_marker": None, "dispatcher_started_at": "x"},
+    }
+
+
+def review(elapsed, **changes):
+    body = {
+        "review_id": "rv-8b1e2f30a9c4d5e6f7a8b9c0",
+        "window": 1,
+        "decision": "extend",
+        "reason": "The squashfs extraction is advancing steadily.",
+        "evidence": ["E14 t+21:10 second partition found", "E16 t+22:10 extraction reports 70%"],
+        "next_step": "List /etc once the extraction finishes",
+        "fallback": None,
+        "expected_version": 1,
+        "digest_elapsed_seconds": elapsed,
+        "transcript_cut_seconds": elapsed - 12,
+        "model": "test-model",
+        "digest": "<the digest the model saw>",
+        "raw_output": '{"decision": "extend"}',
+    }
+    body.update(changes)
+    return body
+
+
+with TestClient(app) as client:
+    claims = {}
+
+    def beat(names):
+        for name in names:
+            project, intent, worker = claims[name]
+            call(client, "heartbeat", "POST", f"/projects/{project}/intents/{intent}/heartbeat", {"worker": worker})
+
+    def keep(until, names, step=60):
+        while frozen.now < START + timedelta(seconds=until):
+            frozen.to(min((frozen.now - START).total_seconds() + step, until))
+            beat(names)
+
+    def project(title, repair):
+        body = {"title": title, "origin": "o", "goal": "g", "bootstrap_enabled": False, "repair_enabled": repair}
+        return call(client, "create", "POST", "/projects", body).json()["project"]["id"]
+
+    call(client, "settings", "GET", "/repair/settings")
+    call(client, "intent_timeout", "PUT", "/settings", {"intent_timeout": 120, "reason_timeout": 120})
+    p, r, q = project("p", True), project("r", True), project("q", False)
+    for number in range(1, 15):
+        call(client, "intent", "POST", f"/projects/{p}/intents", {"from": ["origin"], "description": f"d{number}", "creator": "reasoner", "worker": None})
+        claims[f"p{number}"] = (p, f"i{number:03d}", f"w{number}")
+    for name, project_id in (("r", r), ("q", q)):
+        call(client, "intent", "POST", f"/projects/{project_id}/intents", {"from": ["origin"], "description": "d", "creator": "reasoner", "worker": None})
+        claims[name] = (project_id, "i001", "w" + name)
+    beat(claims)
+    call(client, "poll", "GET", "/repair/runs", headers=AGENT)
+    call(client, "register-q", "PUT", "/repair/runs/run-q-0001", register_body(*claims["q"]), DISPATCHER)
+
+    # Runs of the four CLIs through DS5's endings, as the dispatcher reports them.
+    now = 10
+    for index, cli in enumerate(CLIS):
+        name = f"p{index + 1}"
+        for number, (ending, (exit_fields, outcome)) in enumerate(ENDINGS.items()):
+            frozen.to(now)
+            beat([name])
+            run_id = f"run-{cli}-{ending}"
+            execution = "container" if number % 2 == 0 else "local"
+            seed = SESSION.format(index) if cli == "claudecode" else None
+            body = register_body(*claims[name], cli=cli, execution=execution, session=seed)
+            call(client, "register", "PUT", f"/repair/runs/{run_id}", body, DISPATCHER)
+            if cli in ("codex", "pi"):
+                call(client, "session", "PUT", f"/repair/runs/{run_id}", {**body, "session_id": SESSION.format(index)}, DISPATCHER)
+            frozen.to(now + 3)
+            call(client, "exit", "POST", f"/repair/runs/{run_id}/end", {**exit_fields, "exited_seconds_ago": 0.4}, DISPATCHER)
+            call(client, "outcome", "POST", f"/repair/runs/{run_id}/end", {"outcome": outcome}, DISPATCHER)
+            now += 5
+
+    # A new attempt of the same worker supersedes its open run, whose exit report comes late.
+    frozen.to(now)
+    beat(["p5"])
+    call(client, "register", "PUT", "/repair/runs/run-superseded-0001", register_body(*claims["p5"]), DISPATCHER)
+    frozen.to(now + 30)
+    beat(["p5"])
+    call(client, "register", "PUT", "/repair/runs/run-superseded-0002", register_body(*claims["p5"]), DISPATCHER)
+    call(client, "exit", "POST", "/repair/runs/run-superseded-0001/end", {"timed_out": False, "cancelled": False, "returncode": 0, "exited_seconds_ago": 1.0}, DISPATCHER)
+
+    # Runs the agent reviews, started at T.
+    T = 200
+    reviewed = {
+        "run-extend-0001": ("p6", "codex"),
+        "run-continue-0001": ("p7", "claudecode"),
+        "run-detach-0001": ("p8", "pi"),
+        "run-fallback-0001": ("p9", "codex"),
+        "run-long-0001": ("p10", "codex"),
+        "run-not-reviewed": ("p11", "codex"),
+        "run-mock-0001": ("p12", "mock"),
+        "run-lapse-0001": ("p13", "codex"),
+        "run-release-0001": ("p14", "codex"),
+        "run-r-0001": ("r", "codex"),
+    }
+    frozen.to(T)
+    alive = ["p5", *[name for name, _cli in reviewed.values()]]
+    beat(alive)
+    for run_id, (name, cli) in reviewed.items():
+        call(client, "register", "PUT", f"/repair/runs/{run_id}", register_body(*claims[name], cli=cli), DISPATCHER)
+    call(client, "poll", "GET", "/repair/runs", headers=AGENT)
+    keep(T + 1340, alive)
+    call(client, "too-early", "POST", "/repair/runs/run-extend-0001/reviews", review(1340), AGENT)
+    keep(T + 1352, alive)
+    call(client, "poll", "GET", "/repair/runs", headers=AGENT)
+    call(client, "read", "GET", "/repair/runs/run-extend-0001", headers=AGENT)
+    for label, run_id, body in (
+        ("extend", "run-extend-0001", review(1352, reviewer_pinned=True)),
+        ("replay", "run-extend-0001", review(1352, reviewer_pinned=True)),
+        ("already", "run-extend-0001", review(1352, review_id="rv-another-0123456789")),
+        ("continue", "run-continue-0001", review(1352, decision="continue")),
+        ("detach", "run-detach-0001", {**review(1352, decision="detach"), "expected_version": None}),
+        ("fallback", "run-fallback-0001", review(1352, decision="continue", fallback="model_timeout", reason="automatic", model=None)),
+        ("long", "run-long-0001", review(1352, decision="continue", reason="slow but advancing " * 30, evidence=["e" * 300] * 6, next_step="n" * 300, model="m" * 80)),
+        ("mock", "run-mock-0001", review(1352)),
+        ("digest-early", "run-not-reviewed", review(1344)),
+        ("digest-late", "run-not-reviewed", review(1446)),
+        ("wrong-window", "run-not-reviewed", review(1352, window=2)),
+        ("stale", "run-not-reviewed", review(1352, expected_version=2)),
+        ("unknown", "run-unknown-0001", review(1352)),
+        ("invalid", "run-not-reviewed", review(1352, decision="stop")),
+    ):
+        call(client, label, "POST", f"/repair/runs/{run_id}/reviews", body, AGENT)
+    call(client, "no-token", "POST", "/repair/runs/run-not-reviewed/reviews", review(1352))
+    call(client, "switch-off", "PUT", f"/projects/{r}/repair", {"enabled": False})
+    call(client, "disabled", "POST", "/repair/runs/run-r-0001/reviews", review(1352), AGENT)
+    call(client, "switch-on", "PUT", f"/projects/{r}/repair", {"enabled": True})
+    call(client, "release", "POST", f"/projects/{p}/intents/i014/release", {"worker": "w14"})
+    alive = [name for name in alive if name not in ("p13", "p14")]
+    keep(T + 1790, alive)
+    call(client, "poll", "GET", "/repair/runs", headers=AGENT)
+    keep(T + 1795, alive)
+    call(client, "project", "GET", f"/projects/{p}")
+    call(client, "heartbeat-issues", "POST", f"/projects/{p}/intents/i006/heartbeat", {"worker": "w6"})
+    keep(T + 1805, alive)
+    for run_id, (name, _cli) in reviewed.items():
+        if name in alive:
+            call(client, "exit", "POST", f"/repair/runs/{run_id}/end", {"timed_out": True, "cancelled": False, "returncode": 124, "exited_seconds_ago": 0.3}, DISPATCHER)
+            call(client, "outcome", "POST", f"/repair/runs/{run_id}/end", {"outcome": "success"}, DISPATCHER)
+    keep(T + 1900, alive)
+    call(client, "poll", "GET", "/repair/runs", headers=AGENT)
+    call(client, "late-exit", "POST", "/repair/runs/run-lapse-0001/end", {"timed_out": True, "cancelled": False, "returncode": 124, "exited_seconds_ago": 400.0}, DISPATCHER)
+    cursor = None
+    while True:
+        params = "?include_ended=true&limit=4" + ("" if cursor is None else "&cursor=" + cursor)
+        page = call(client, "page", "GET", "/repair/runs" + params, headers=AGENT).json()
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    for run_id in reviewed:
+        call(client, "read", "GET", f"/repair/runs/{run_id}", headers=AGENT)
+    call(client, "projects", "GET", "/projects")
+    call(client, "project", "GET", f"/projects/{p}")
+    call(client, "settings", "GET", "/repair/settings")
+
+
+def dump(path):
+    conn = sqlite3.connect(path)
+    try:
+        tables = {}
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"):
+            columns = [row[1] for row in conn.execute(f'PRAGMA table_info("{name}")')]
+            rows = [list(row) for row in conn.execute(f'SELECT * FROM "{name}" ORDER BY rowid')]
+            tables[name] = {"columns": columns, "rows": rows}
+        return tables
+    finally:
+        conn.close()
+
+
+Path(out).write_text(
+    json.dumps(
+        {
+            "cairn": cairn.__file__,
+            "calls": calls,
+            "records": records,
+            "databases": {name: dump(Path(work) / f"{name}.db") for name in ("script", "repair")},
+        }
+    ),
+    encoding="utf-8",
+)
+"""
+# The four fields a Phase 3 run view adds (spec 7.6), and their values on a run that a shadow-mode server with the slice
+# at 600 s registered without a ceiling; the four keys GET /repair/settings appends, and their values in shadow mode.
+RUN_VIEW_FIELDS = {"ceiling_seconds": None, "seal_margin_seconds": None, "applied_version": 1, "slice_seconds": 600}
+APPENDED_SETTINGS = {
+    "max_extensions_per_intent": 0,
+    "apply_requested": False,
+    "apply_blocked_by": None,
+    "owner_code": "not_configured",
+}
+
+
+def _shadow_server(src: Path, work: Path) -> dict[str, Any]:
+    """SHADOW_SERVER run by the tree whose cairn/src is `src`, in a process of its own; its report."""
+    work.mkdir()
+    (work / "server.py").write_text(SHADOW_SERVER, encoding="utf-8")
+    home = work / "home"
+    home.mkdir()
+    env = {name: value for name, value in os.environ.items() if not name.startswith(("CAIRN_", "PYTHON"))}
+    env.update(
+        {
+            "PYTHONPATH": str(src),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HOME": str(home),
+            "TZ": "UTC",
+            **TOKEN_VARIABLES,
+            repair_settings.SLICE_VARIABLE: "600",
+        }
+    )
+    out = work / "report.json"
+    script_file = Path(__file__).resolve().parent / "test_repair_server_script.py"
+    result = subprocess.run(
+        [sys.executable, str(work / "server.py"), str(out), str(script_file), str(work)],
+        env=env,
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert Path(report["cairn"]).resolve().is_relative_to(src.resolve()), report["cairn"]
+    return report
+
+
+def _without_phase3_fields(value: Any, stripped: list[str]) -> Any:
+    """`value` without the four fields of every run view in it, each checked to hold its shadow-mode value; `stripped`
+    gets one entry per run view.
+    """
+    if isinstance(value, list):
+        return [_without_phase3_fields(item, stripped) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if {"run_id", "budget_seconds", "deadline_at", "version", "window"} <= set(value):
+        assert {name: value.get(name, "missing") for name in RUN_VIEW_FIELDS} == RUN_VIEW_FIELDS, value
+        stripped.append(value["run_id"])
+        value = {key: item for key, item in value.items() if key not in RUN_VIEW_FIELDS}
+    return {key: _without_phase3_fields(item, stripped) for key, item in value.items()}
+
+
+# P3S22
+def test_shadow_mode_answers_equal_phase2(tmp_path: Path) -> None:
+    base_src = _base_tree(tmp_path / "base")
+    base = _shadow_server(base_src, tmp_path / "base-run")
+    tree = _shadow_server(REPO / "cairn" / "src", tmp_path / "tree-run")
+
+    # The same calls, with the same statuses and bodies, but for Phase 3's additions (spec 2.2's table, row 2): the
+    # settings' four appended keys and the run views' four fields.
+    assert [call[:2] for call in tree["calls"]] == [call[:2] for call in base["calls"]]
+    stripped: list[str] = []
+    settings_answers = 0
+    for (label, _status, tree_text), (_label, _status, base_text) in zip(tree["calls"], base["calls"], strict=True):
+        try:
+            tree_body, base_body = json.loads(tree_text), json.loads(base_text)
+        except ValueError:
+            assert tree_text == base_text, label
+            continue
+        if label == "settings":
+            assert list(tree_body)[-4:] == list(APPENDED_SETTINGS), tree_body
+            assert {key: tree_body.pop(key) for key in APPENDED_SETTINGS} == APPENDED_SETTINGS
+            settings_answers += 1
+        tree_body = _without_phase3_fields(tree_body, stripped)
+        assert json.dumps(tree_body) == json.dumps(base_body), (label, tree_text[:300], base_text[:300])
+    assert settings_answers == 2 and len(stripped) > 50
+    assert {"extend", "detach", "fallback", "long"} <= {label for label, *_rest in tree["calls"]}
+    # The review answers are Phase 2's: shadow mode, never applied.
+    reviews = [json.loads(text) for label, _status, text in tree["calls"] if label in ("extend", "replay", "detach")]
+    assert [(answer["created"], answer["mode"], answer["applied"]) for answer in reviews] == [
+        (True, "shadow", False),
+        (False, "shadow", False),
+        (True, "shadow", False),
+    ]
+
+    # The same log records of the server's loggers, the review line's literal mode=shadow applied=false included, and
+    # no "repair issue texts" line at either start (nothing is marked).
+    assert tree["records"] == base["records"]
+    messages = [message for _name, _level, message in tree["records"]]
+    assert sum("mode=shadow applied=false" in message for message in messages) == 5
+    assert not [message for message in messages if message.startswith("repair issue texts")]
+
+    # The same rows in every table of both databases, but for repair_runs' four columns: NULL, NULL, 1 and 600.
+    for name in ("script", "repair"):
+        tree_tables, base_tables = tree["databases"][name], base["databases"][name]
+        assert set(tree_tables) == set(base_tables), name
+        for table_name, base_table in base_tables.items():
+            tree_table = tree_tables[table_name]
+            if table_name != "repair_runs":
+                assert tree_table == base_table, (name, table_name)
+                continue
+            assert tree_table["columns"] == [*base_table["columns"], *RUN_VIEW_FIELDS], name
+            width = len(base_table["columns"])
+            assert [row[:width] for row in tree_table["rows"]] == base_table["rows"], name
+            assert all(row[width:] == list(RUN_VIEW_FIELDS.values()) for row in tree_table["rows"]), name
+    assert len(base["databases"]["repair"]["repair_runs"]["rows"]) == 40
+    shutil.rmtree(tmp_path / "base", ignore_errors=True)

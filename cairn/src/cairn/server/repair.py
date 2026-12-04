@@ -1,8 +1,8 @@
 """Repair layer (shadow mode): the server side of a run's life.
 
 The dispatcher registers each explore run of a switched-on project, the repair agent reviews it at most once in its
-review window, and the dispatcher's /end, or failing that the sweep, ends it. Phase 2 records and never applies:
-nothing here moves a deadline or changes how a run starts, runs or ends.
+review window, and the dispatcher's /end, or failing that the sweep, ends it. In shadow mode, Phase 2's, the server
+records and never applies: nothing here moves a deadline or changes how a run starts, runs or ends.
 
 This module holds the constants, the clock, the window maths, liveness, the sweep, the not-reviewed rule, the
 stamping of ended runs on their issues, the run views and the text cleaning. Only the repair endpoints call it,
@@ -13,7 +13,12 @@ so the sweep has no orphan pass. Every read here joins a run with its intent and
 gone (possible only after a delete run outside Cairn with foreign keys off) is never read.
 
 Phase 3 adds the seal, the applied version that the dispatcher's sync and /end report, the apply status of an
-extension, which the run's row decides once it is granted (spec 6.4), and the repair_overrun issue (spec 8.3).
+extension, which the run's row decides once it is granted (spec 6.4), and the repair_overrun issue (spec 8.3). In apply
+mode (repair_settings), an extend is applied in the transaction that records it: the apply step checks its limits there
+and moves the run's deadline by the run's own slice (spec 7.2); every other decision is still only recorded, and shadow
+mode records as Phase 2. With an owner code configured, ready or unusable, a new repair_review issue carries only the
+decision, its timing and its apply status, and the texts are served to the owner alone (spec 8); at each start the
+lifespan hides the texts of earlier issues, or, with no owner-code variable present, puts them back (spec 8.2).
 """
 
 from __future__ import annotations
@@ -103,6 +108,14 @@ DISPLAY_EVIDENCE_MAX_ITEMS = 4
 DISPLAY_EVIDENCE_MAX_CHARS = 200
 DISPLAY_NEXT_STEP_MAX_CHARS = 200
 DISPLAY_MODEL_MAX_CHARS = 64
+# The keys of a repair_review issue that only the owner reads once an owner code is configured, ready or unusable
+# (spec 8.1), in the order Phase 2's issue holds them, right after slices_used; and the mark of an issue without them.
+OWNER_ONLY_KEYS = ("reason", "evidence", "next_step", "display_truncated", "fallback", "model")
+TEXTS_HIDDEN = "texts_hidden"
+
+# The apply step (spec 7.2). An extended run holds its place in max_extended_runs while its row is open and, once its
+# row has ended, until this long past its granted deadline, whatever ended it: its process can outlive its row.
+EXTENDED_RUN_HOLD_SECONDS = 60
 
 # The fields of the /end the dispatcher sends when the execute process exits (the other one carries the outcome).
 EXIT_REPORT_FIELDS: frozenset[str] = frozenset({"timed_out", "cancelled", "returncode", "exited_seconds_ago"})
@@ -801,12 +814,17 @@ def _record_not_reviewed(
     alive_at: datetime,
     agent_seen_before: datetime | None,
 ) -> bool:
-    """Insert the server's not-reviewed record and, only if that row was new, its issue."""
+    """Insert the server's not-reviewed record and, only if that row was new, its issue.
+
+    The record carries the server's mode as an agent review does: "shadow" as in Phase 2, or "apply" in apply mode,
+    never applied (spec 8.1). With an owner code configured, its issue leaves out display_truncated and is marked
+    texts_hidden; the record keeps it.
+    """
     run_ended = run["ended_at"] is not None
     why = "agent_seen" if agent_seen_before is not None and agent_seen_before >= window.opens else "agent_not_seen"
     detail = {
         "decision": "not_reviewed",
-        "mode": "shadow",
+        "mode": "apply" if repair_settings.current().apply_mode else "shadow",
         "applied": False,
         **_snapshot(run, window, alive_at),
         "display_truncated": False,
@@ -824,7 +842,7 @@ def _record_not_reviewed(
         return False
     # The ending and its stamping came before this window step, so a record of an ended run is stamped here.
     issue_detail = {**detail, **end_stamp(run)} if run_ended else detail
-    issue_id = _insert_issue(conn, run, issue_detail, created_at)
+    issue_id = _insert_issue(conn, run, issue_texts(issue_detail), created_at)
     conn.execute(
         "UPDATE repair_reviews SET issue_id = ? WHERE run_id = ? AND window_no = ?",
         (issue_id, run["run_id"], window.number),
@@ -1162,15 +1180,204 @@ def loggable_name(value: object) -> str:
     return "-"
 
 
+# --------------------------------------------------------------------------- the texts of an issue (spec 8)
+
+
+def display_texts(
+    reason: str, evidence: list[str], next_step: str | None, fallback: str | None, model: str | None
+) -> dict[str, Any]:
+    """The display copies of a review's cleaned texts, in Phase 2's issue order: the reason, at most four evidence
+    items and the next step cut to their display lengths, whether anything was cut, the fallback, and the model cut to
+    its display length. Phase 2's issue, the owner's details (spec 7.9) and the restore of hidden texts (spec 8.2) all
+    take them from here.
+    """
+    shown_evidence = evidence[:DISPLAY_EVIDENCE_MAX_ITEMS]
+    display_truncated = (
+        len(reason) > DISPLAY_REASON_MAX_CHARS
+        or len(evidence) > DISPLAY_EVIDENCE_MAX_ITEMS
+        or any(len(item) > DISPLAY_EVIDENCE_MAX_CHARS for item in shown_evidence)
+        or (next_step is not None and len(next_step) > DISPLAY_NEXT_STEP_MAX_CHARS)
+    )
+    return {
+        "reason": reason[:DISPLAY_REASON_MAX_CHARS],
+        "evidence": [item[:DISPLAY_EVIDENCE_MAX_CHARS] for item in shown_evidence],
+        "next_step": next_step[:DISPLAY_NEXT_STEP_MAX_CHARS] if next_step is not None else None,
+        "display_truncated": display_truncated,
+        "fallback": fallback,
+        "model": model[:DISPLAY_MODEL_MAX_CHARS] if model is not None else None,
+    }
+
+
+def stored_display_texts(stored: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The display copies of an agent review's texts, cut from its stored detail (repair_reviews.detail_json) as
+    Phase 2's issue cuts them. A detail that cannot be read (None), or a text of the wrong type in it, gives empty
+    texts: an empty reason, no evidence, and no next step, fallback or model.
+    """
+    stored = stored or {}
+    reason, evidence, next_step = stored.get("reason"), stored.get("evidence"), stored.get("next_step")
+    fallback, model = stored.get("fallback"), stored.get("model")
+    return display_texts(
+        reason if isinstance(reason, str) else "",
+        [item for item in evidence if isinstance(item, str)] if isinstance(evidence, list) else [],
+        next_step if isinstance(next_step, str) else None,
+        fallback if isinstance(fallback, str) else None,
+        model if isinstance(model, str) else None,
+    )
+
+
+def owner_code_configured() -> bool:
+    """Whether an owner code is configured, ready or unusable (spec 4.2, 8.1): then a repair_review issue keeps only the
+    decision and its timing, and the texts are the owner's.
+    """
+    return repair_owner.state() != "not_configured"
+
+
+def _without_texts(detail: Mapping[str, Any]) -> dict[str, Any]:
+    """An issue's detail without the owner-only keys, marked texts_hidden (spec 8.1, 8.2)."""
+    return {**{key: value for key, value in detail.items() if key not in OWNER_ONLY_KEYS}, TEXTS_HIDDEN: True}
+
+
+def issue_texts(detail: dict[str, Any]) -> dict[str, Any]:
+    """The detail of a new repair_review issue as it is stored: as it is without an owner code configured (Phase 2's
+    keys); with one configured, ready or unusable, without the owner-only keys and marked texts_hidden (spec 8.1).
+    """
+    return _without_texts(detail) if owner_code_configured() else detail
+
+
+def _with_texts(detail: Mapping[str, Any], texts: Mapping[str, Any]) -> dict[str, Any]:
+    """A hidden issue's detail with its owner-only keys back where Phase 2's issue holds them, right after
+    slices_used, and without the texts_hidden mark (spec 8.2).
+    """
+    restored: dict[str, Any] = {}
+    for key, value in detail.items():
+        if key == TEXTS_HIDDEN or key in OWNER_ONLY_KEYS:
+            continue
+        restored[key] = value
+        if key == "slices_used":
+            restored.update(texts)
+    if "slices_used" not in restored:
+        restored.update(texts)
+    return restored
+
+
+# --------------------------------------------------------------------------- the apply step (spec 7.2)
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    """What the apply step made of a review: the server's mode when it was recorded, whether its run changed (only a
+    granted extension), and the keys its stored detail and issue gain: the apply status, with what refused it, or, for
+    a grant, the version it made, the deadline before it, and the run's new deadline and slices (spec 6.4).
+    """
+
+    mode: str
+    applied: bool = False
+    marks: tuple[tuple[str, Any], ...] = ()
+
+    def status(self) -> dict[str, Any]:
+        return dict(self.marks)
+
+
+def apply_step(conn: sqlite3.Connection, run: RowLike, body: ReviewRequest, now: datetime) -> ApplyResult:
+    """Decide a review that passed every check of its post, in its BEGIN IMMEDIATE transaction (spec 7.2), and make a
+    grant's guarded UPDATE there.
+
+    Shadow mode: nothing (Phase 2). A continue: nothing to apply. Otherwise the first rule of _apply_refusal that fails
+    refuses it, and nothing changes; when every rule holds, the run's deadline moves by the run's own slice, its
+    version and slices_used go up by one, in an UPDATE guarded by the version read in this transaction. Every limit is
+    counted inside this transaction, so two reviews can never both pass one. record_agent_review calls it first and
+    stores the review with its result in the same transaction, so a failure there rolls the extension back with the
+    review and its issue, and the guard's refusal, `changed`, is what the review records.
+    """
+    settings = repair_settings.current()
+    if not settings.apply_mode:
+        return ApplyResult("shadow")
+    if body.decision == "continue":
+        return ApplyResult("apply")
+    refused_by = _apply_refusal(conn, run, body, settings, now)
+    if refused_by is None:
+        granted = _grant(conn, run, now)
+        if granted is not None:
+            return ApplyResult("apply", applied=True, marks=granted)
+        refused_by = "changed"  # the guard: unreachable under BEGIN IMMEDIATE
+    return ApplyResult("apply", marks=(("apply_status", "refused"), ("refused_by", refused_by)))
+
+
+def _apply_refusal(
+    conn: sqlite3.Connection,
+    run: RowLike,
+    body: ReviewRequest,
+    settings: repair_settings.RepairSettings,
+    now: datetime,
+) -> str | None:
+    """The first of spec 7.2's apply rules that refuses an extend or a detach, in their order, or None."""
+    if body.decision == "detach":
+        return "detach_not_enabled"  # Phase 4
+    if body.reviewer_pinned is not True:
+        return "reviewer_not_pinned"
+    if run["ceiling_seconds"] is None:
+        return "not_on_wrapper_path"  # the run cannot take a new deadline
+    if int(run["slices_used"]) >= settings.effective_max_extensions_per_run:
+        return "limit_per_run"
+    # Every attempt of the intent registered while Repair was on, ended ones included (repair_runs_by_intent).
+    used = conn.execute(
+        "SELECT COALESCE(SUM(slices_used), 0) FROM repair_runs WHERE project_id = ? AND intent_id = ?",
+        (run["project_id"], run["intent_id"]),
+    ).fetchone()[0]
+    if used >= settings.effective_max_extensions_per_intent:
+        return "limit_per_intent"
+    # An extended run holds its place while its row is open and, once ended, until 60 s past its granted deadline,
+    # whatever ended it: its process can outlive its row.
+    held_until = format_time(now - timedelta(seconds=EXTENDED_RUN_HOLD_SECONDS))
+    extended = conn.execute(
+        "SELECT COUNT(*) FROM repair_runs WHERE slices_used > 0 AND (ended_at IS NULL OR deadline_at > ?)",
+        (held_until,),
+    ).fetchone()[0]
+    if extended >= settings.effective_max_extended_runs:
+        return "limit_extended_runs"
+    deadline = _required_time(run["deadline_at"]) + timedelta(seconds=run_slice_seconds(run))
+    ceiling = _required_time(run["started_at"]) + timedelta(seconds=int(run["ceiling_seconds"]))
+    if deadline > ceiling:
+        return "limit_ceiling"
+    return None
+
+
+def _grant(conn: sqlite3.Connection, run: RowLike, now: datetime) -> tuple[tuple[str, Any], ...] | None:
+    """The grant's UPDATE: the deadline one slice of the run's own later, the version and slices_used one higher,
+    guarded by the run's version, its being open and its state. Its marks, or None if it changed no row.
+    """
+    previous = run["deadline_at"]
+    deadline = format_time(_required_time(previous) + timedelta(seconds=run_slice_seconds(run)))
+    cursor = conn.execute(
+        "UPDATE repair_runs SET deadline_at = ?, version = version + 1, slices_used = slices_used + 1, updated_at = ?"
+        " WHERE run_id = ? AND version = ? AND ended_at IS NULL AND state = 'running'",
+        (deadline, format_time(now), run["run_id"], run["version"]),
+    )
+    if cursor.rowcount != 1:
+        return None
+    return (
+        ("apply_status", "granted"),
+        ("granted_version", int(run["version"]) + 1),
+        ("previous_deadline_at", previous),
+        ("deadline_at", deadline),
+        ("slices_used", int(run["slices_used"]) + 1),
+    )
+
+
 def record_agent_review(
     conn: sqlite3.Connection, run: RowLike, body: ReviewRequest, now: datetime
 ) -> tuple[sqlite3.Row, IntentIssue]:
-    """Store an agent review that passed every check of its post, with its display issue, and settle the window.
+    """Decide an agent review that passed every check of its post with the apply step, then store it, with its display
+    issue, and settle the window, all in the caller's transaction (spec 7.2).
 
     The full cleaned texts, the digest with its SHA-256 and the raw output go to repair_reviews; the issue gets the
-    short display copies. Shadow mode: the decision is recorded and never applied, so the run's deadline, version,
-    slices and state do not change, whatever the decision.
+    short display copies, or, with an owner code configured, ready or unusable, only the decision and its timing
+    (spec 8.1). Both carry the server's mode and the apply step's result, and an extend's slice, the run's own. Shadow
+    mode: the decision is recorded and never applied, so the run's deadline, version, slices and state do not change,
+    whatever the decision, and the review is stored and logged as in Phase 2. `run` is the row read before the apply
+    step, so the review's timing is the run's when it was reviewed; a grant's marks give the new deadline and slices.
     """
+    applied = apply_step(conn, run, body, now)
     window = current_window(run)
     reason = clean_text(body.reason)
     evidence = [item for item in (clean_text(text) for text in body.evidence) if item]
@@ -1179,8 +1386,8 @@ def record_agent_review(
     snapshot = _snapshot(run, window, now)
     stored: dict[str, Any] = {
         "decision": body.decision,
-        "mode": "shadow",
-        "applied": False,
+        "mode": applied.mode,
+        "applied": applied.applied,
         **snapshot,
         "reason": reason,
         "evidence": evidence,
@@ -1191,31 +1398,24 @@ def record_agent_review(
         "digest_elapsed_seconds": body.digest_elapsed_seconds,
         "transcript_cut_seconds": body.transcript_cut_seconds,
     }
-    shown_evidence = evidence[:DISPLAY_EVIDENCE_MAX_ITEMS]
-    display_truncated = (
-        len(reason) > DISPLAY_REASON_MAX_CHARS
-        or len(evidence) > DISPLAY_EVIDENCE_MAX_ITEMS
-        or any(len(item) > DISPLAY_EVIDENCE_MAX_CHARS for item in shown_evidence)
-        or (next_step is not None and len(next_step) > DISPLAY_NEXT_STEP_MAX_CHARS)
-    )
     display: dict[str, Any] = {
         "decision": body.decision,
-        "mode": "shadow",
-        "applied": False,
+        "mode": applied.mode,
+        "applied": applied.applied,
         **snapshot,
-        "reason": reason[:DISPLAY_REASON_MAX_CHARS],
-        "evidence": [item[:DISPLAY_EVIDENCE_MAX_CHARS] for item in shown_evidence],
-        "next_step": next_step[:DISPLAY_NEXT_STEP_MAX_CHARS] if next_step is not None else None,
-        "display_truncated": display_truncated,
-        "fallback": body.fallback,
-        "model": model[:DISPLAY_MODEL_MAX_CHARS] if model is not None else None,
+        **display_texts(reason, evidence, next_step, body.fallback, model),
     }
     if body.decision == "extend":
-        slice_seconds = repair_settings.current().slice_seconds
+        # The slice a grant adds to this run (spec 8.1), in either mode, whatever the setting is now.
+        slice_seconds = run_slice_seconds(run)
         stored["slice_seconds"] = slice_seconds
         display["slice_seconds"] = slice_seconds
+    status = applied.status()
+    stored.update(status)
+    display.update(status)
     if run["ended_at"] is not None:
         display.update(end_stamp(run))
+    display = issue_texts(display)
     created_at = format_time(now)
     issue_id = _insert_issue(conn, run, display, created_at)
     digest_sha256 = hashlib.sha256(body.digest.encode("utf-8")).hexdigest() if body.digest is not None else None
@@ -1236,16 +1436,7 @@ def record_agent_review(
         ),
     )
     _mark_settled(conn, run["run_id"], window.number, now)
-    log_after_commit(
-        "repair review recorded run=%s project=%s intent=%s window=%s decision=%s fallback=%s mode=shadow"
-        " applied=false",
-        run["run_id"],
-        run["project_id"],
-        run["intent_id"],
-        window.number,
-        body.decision,
-        body.fallback,
-    )
+    _log_review(run, window.number, body, applied)
     review = conn.execute(
         "SELECT * FROM repair_reviews WHERE run_id = ? AND window_no = ?", (run["run_id"], window.number)
     ).fetchone()
@@ -1258,6 +1449,181 @@ def record_agent_review(
         updated_at=created_at,
     )
     return review, issue
+
+
+def _log_review(run: RowLike, window_number: int, body: ReviewRequest, applied: ApplyResult) -> None:
+    """The review's lines, once its transaction has committed (spec 7.2, 13): in shadow mode Phase 2's line, with its
+    literal mode=shadow applied=false; in apply mode its own format, applied in lower case, then the extension's line
+    when the apply step granted or refused it.
+    """
+    if applied.mode == "shadow":
+        log_after_commit(
+            "repair review recorded run=%s project=%s intent=%s window=%s decision=%s fallback=%s mode=shadow"
+            " applied=false",
+            run["run_id"],
+            run["project_id"],
+            run["intent_id"],
+            window_number,
+            body.decision,
+            body.fallback,
+        )
+        return
+    log_after_commit(
+        "repair review recorded run=%s project=%s intent=%s window=%s decision=%s fallback=%s mode=apply applied=%s",
+        run["run_id"],
+        run["project_id"],
+        run["intent_id"],
+        window_number,
+        body.decision,
+        body.fallback,
+        "true" if applied.applied else "false",
+    )
+    status = applied.status()
+    if status.get("apply_status") == "granted":
+        log_after_commit(
+            "repair extension granted run=%s version=%s deadline_at=%s",
+            run["run_id"],
+            status["granted_version"],
+            status["deadline_at"],
+        )
+    elif status.get("apply_status") == "refused":
+        log_after_commit("repair extension refused run=%s reason=%s", run["run_id"], status["refused_by"])
+
+
+# --------------------------------------------------------------------------- the owner's review details (spec 7.9)
+
+# The agent reviews of one project, newest first.
+_REVIEW_DETAILS_SQL = (
+    "SELECT repair_reviews.issue_id, repair_reviews.run_id, repair_runs.intent_id, repair_reviews.window_no,"
+    " repair_reviews.decision, repair_reviews.created_at, repair_reviews.detail_json"
+    " FROM repair_reviews JOIN repair_runs USING (run_id)"
+    " WHERE repair_runs.project_id = ? AND repair_reviews.source = 'agent'"
+    " ORDER BY repair_reviews.created_at DESC, repair_reviews.rowid DESC"
+)
+
+
+def review_details(conn: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
+    """The agent reviews of a project as the owner reads them, newest first: each review's own columns and the display
+    copies of its texts, cut from its stored detail as Phase 2's issue cuts them (a detail that cannot be read gives
+    empty texts). Never the digest or the raw output, which stay behind the agent token.
+    """
+    return [
+        {
+            "issue_id": row["issue_id"],
+            "run_id": row["run_id"],
+            "intent_id": row["intent_id"],
+            "window": row["window_no"],
+            "decision": row["decision"],
+            "created_at": row["created_at"],
+            **stored_display_texts(_loads_object(row["detail_json"])),
+        }
+        for row in conn.execute(_REVIEW_DETAILS_SQL, (project_id,)).fetchall()
+    ]
+
+
+# --------------------------------------------------------------------------- the issue texts at a start (spec 8.2)
+
+
+def hide_or_restore_issue_texts() -> None:
+    """The lifespan's pass over the repair_review issues, after the start-up read of the owner code (spec 8.2).
+
+    With an owner code configured, ready or unusable, it hides the texts of every issue that still has one, so that a
+    mistyped hash file or an empty variable still keeps them out. With neither owner-code variable present, Phase 2's
+    state, it puts back the texts of every issue marked texts_hidden, from their reviews' stored details. A failure
+    logs one WARNING with the exception's class and the server starts; the next start tries again.
+    """
+    if owner_code_configured():
+        _hide_issue_texts()
+    else:
+        _restore_issue_texts()
+
+
+def _hide_issue_texts() -> None:
+    """Remove the owner-only keys from every repair_review issue that still has one and mark it texts_hidden, in one
+    transaction; idempotent. The full texts stay in repair_reviews.
+    """
+    count = 0
+    try:
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed_at: str | None = None  # the clock is read only for a write
+            issues = conn.execute(
+                "SELECT id, detail_json FROM intent_issues WHERE kind = ? ORDER BY id", (REPAIR_REVIEW,)
+            ).fetchall()
+            for issue in issues:
+                detail = _loads_object(issue["detail_json"])
+                if detail is None or not any(key in detail for key in OWNER_ONLY_KEYS):
+                    continue
+                changed_at = changed_at or format_time(server_now())
+                conn.execute(
+                    "UPDATE intent_issues SET detail_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(_without_texts(detail), ensure_ascii=False), changed_at, issue["id"]),
+                )
+                count += 1
+    except Exception as error:  # any failure: the server starts, and the next start tries again
+        LOG.warning("repair issue texts not hidden error=%s", type(error).__name__)
+        return
+    LOG.info("repair issue texts hidden count=%s", count)
+
+
+# Issues that may be marked texts_hidden: the mark's key in their JSON text. Each one found is parsed.
+_MARKED_SQL = (
+    "SELECT id, run_id, detail_json FROM intent_issues WHERE kind = ? AND instr(detail_json, ?) > 0 ORDER BY id"
+)
+
+
+def _marked(issues: list[sqlite3.Row]) -> list[tuple[sqlite3.Row, dict[str, Any]]]:
+    """The issues marked texts_hidden, each with its detail."""
+    marked = []
+    for issue in issues:
+        detail = _loads_object(issue["detail_json"])
+        if detail is not None and detail.get(TEXTS_HIDDEN) is True:
+            marked.append((issue, detail))
+    return marked
+
+
+def _restore_issue_texts() -> None:
+    """Put back the texts of every issue marked texts_hidden, with neither owner-code variable present.
+
+    A read-only transaction first: with no issue marked, as in every deployment that never had an owner code, nothing
+    is written and nothing is logged. Otherwise, in one transaction, each marked issue gets back the owner-only keys
+    its review's stored detail holds, an agent review's as the display copies Phase 2's issue holds, and loses the
+    mark; a stored detail that cannot be read leaves its issue as it is. A WARNING says how many issues were restored,
+    because the texts are readable by workers again.
+    """
+    pattern = f'"{TEXTS_HIDDEN}"'
+    count = 0
+    try:
+        with db.get_conn() as conn:
+            conn.execute("BEGIN")  # read only
+            if not _marked(conn.execute(_MARKED_SQL, (REPAIR_REVIEW, pattern)).fetchall()):
+                return
+        with db.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed_at: str | None = None  # the clock is read only for a write
+            for issue, detail in _marked(conn.execute(_MARKED_SQL, (REPAIR_REVIEW, pattern)).fetchall()):
+                review = conn.execute(
+                    "SELECT source, detail_json FROM repair_reviews WHERE issue_id = ? AND run_id = ?",
+                    (issue["id"], issue["run_id"]),
+                ).fetchone()
+                stored = _loads_object(review["detail_json"]) if review is not None else None
+                if review is None or stored is None:
+                    continue
+                if review["source"] == "agent":
+                    texts = stored_display_texts(stored)
+                else:  # the server's not-reviewed record keeps display_truncated alone
+                    texts = {key: stored[key] for key in OWNER_ONLY_KEYS if key in stored}
+                changed_at = changed_at or format_time(server_now())
+                conn.execute(
+                    "UPDATE intent_issues SET detail_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(_with_texts(detail, texts), ensure_ascii=False), changed_at, issue["id"]),
+                )
+                count += 1
+    except Exception as error:  # any failure: the server starts, and the next start tries again
+        LOG.warning("repair issue texts not restored error=%s", type(error).__name__)
+        return
+    if count:
+        LOG.warning("repair issue texts restored count=%s", count)
 
 
 # --------------------------------------------------------------------------- views
@@ -1293,12 +1659,16 @@ def load_issue(conn: sqlite3.Connection, issue_id: int | None) -> IntentIssue | 
 
 
 def review_body(conn: sqlite3.Connection, review: RowLike, *, created: bool) -> dict[str, Any]:
-    """The answer to a review post: the stored review and its issue, in shadow mode, never applied."""
+    """The answer to a review post: the stored review and its issue, with the mode and the apply step's result stored
+    with it (spec 7.2), on a replay too: "shadow" and never applied in shadow mode, as in Phase 2; applied only for a
+    granted extension.
+    """
     issue = load_issue(conn, review["issue_id"])
+    stored = _loads_object(review["detail_json"]) or {}
     return {
         "created": created,
-        "mode": "shadow",
-        "applied": False,
+        "mode": "apply" if stored.get("mode") == "apply" else "shadow",
+        "applied": stored.get("applied") is True,
         "review": review_record(review),
         "issue": issue.model_dump() if issue is not None else None,
     }
