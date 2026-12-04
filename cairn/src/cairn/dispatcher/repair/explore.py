@@ -18,6 +18,10 @@ Rules for the pass-throughs (spec 8.4), each enforced by a test:
   nothing is registered; communicate(t) calls the real communicate(t), then the hook, and returns the same
   ProcessResult; kill() and cancel(reason) forward, as the heartbeat lease and the cancellation call them.
 - B5 Hooks never break the run. Every hook goes through _quietly; if one fails, the run carries on unobserved.
+
+Phase 3 (spec 9.3): when rules P1-P4 hold at the run's start, the backend is repair/deadline.py's DeadlineBackend, a
+subclass of ObservedBackend whose execute runs under the deadline wrapper (the wrapper path); otherwise it is
+ObservedBackend, unchanged (the forward path). Without the dispatcher's opt-in (repair/settings.py) P1 never holds.
 """
 
 from __future__ import annotations
@@ -54,7 +58,7 @@ def run_explore_task_with_repair(
 ) -> str:
     """Today's explore task, unchanged, with its run reported for the repair agent (Phase 2, shadow mode)."""
     run = _new_shadow_run(config, container_manager, project, intent, worker, cancellation)  # no I/O; never raises
-    backend = container_manager if run is None else ObservedBackend(container_manager, run)
+    backend = container_manager if run is None else _observed_backend(container_manager, run)  # no I/O; never raises
     outcome: str | None = None
     try:
         # run_explore_task declares ContainerManager but takes either backend, as local mode already shows; cast()
@@ -109,6 +113,18 @@ def _new_shadow_run(
             type(exc).__name__,
         )
         return None
+
+
+def _observed_backend(container_manager: ExecutionBackend, run: ShadowRun) -> ObservedBackend:
+    """The run's pass-through: Phase 2's ObservedBackend, or, when rules P1-P4 of Phase 3 spec 9.3 hold at the run's
+    start (the dispatcher's opt-in and a settings snapshot within its cap among them), repair/deadline.py's
+    DeadlineBackend, which runs the execute under the deadline wrapper. ObservedBackend whenever the choice fails."""
+    try:
+        from cairn.dispatcher.repair.deadline import choose_backend  # it imports this module: not at the top
+
+        return choose_backend(container_manager, run)
+    except Exception:
+        return ObservedBackend(container_manager, run)
 
 
 def _quietly(run: ShadowRun, hook: str, function: Callable[..., Any], *args: Any) -> Any:

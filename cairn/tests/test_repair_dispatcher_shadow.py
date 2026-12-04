@@ -123,6 +123,19 @@ SPEC_LINES = (
     "repair shadow hook failed project=%s intent=%s worker=%s run=%s hook=%s error=%s",
     "repair shadow reporter failed project=%s intent=%s worker=%s run=%s",
     "repair module unavailable, running today's explore task project=%s",
+    # Phase 3 spec 9.13: the wrapper path's lines.
+    "repair deadline wrapper used project=%s intent=%s worker=%s run=%s budget=%ss ceiling=%ss margin=%ss",
+    "repair deadline wrapper not used project=%s intent=%s run=%s reason=%s",
+    "repair deadline extended project=%s intent=%s run=%s version=%s offset=%ss",
+    "repair deadline sealed project=%s intent=%s run=%s version=%s",
+    "repair deadline sync failed project=%s intent=%s run=%s status=%s",
+    "repair deadline stop written project=%s intent=%s run=%s cause=%s",
+    "repair deadline stop fallback project=%s intent=%s run=%s cause=%s",
+    "repair deadline overrun project=%s intent=%s run=%s waited_s=%s",
+    "repair deadline wait inline project=%s intent=%s run=%s",
+    "repair deadline write failed project=%s intent=%s run=%s kind=%s error=%s",
+    "repair deadline setting rejected name=%s",
+    "repair deadline snapshot over cap slice=%ss max_slice=%ss",
 )
 NOT_CONFIGURED = SPEC_LINES[1]
 HOUSEKEEPING_FAILED = SPEC_LINES[6]

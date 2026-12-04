@@ -18,6 +18,12 @@ without it. Nothing here raises into the scheduler.
 Without a repair: section none of this exists, and with the section the scheduler and every run are as before: the
 thread only reads dispatch.yaml's values, writes in the copy root, and reads two existing endpoints of the server
 (GET /projects, and GET /projects/{id} for a folder that may be removed), without the repair token.
+
+Phase 3 (spec 9.2): start_repair_side first reads the dispatcher's opt-in and its cap from its own environment, once,
+and removes both (repair/settings.py). Each pass then begins with one more step, before the copy housekeeping: with the
+opt-in, GET /repair/settings into the settings snapshot, without the token; without it, the step returns at once and
+sends nothing, so the thread's requests and records are Phase 2's. The step catches everything itself and logs nothing
+but the snapshot's over-cap WARNING; its guard is only a backstop.
 """
 
 from __future__ import annotations
@@ -33,7 +39,7 @@ from contextlib import suppress
 from typing import Any
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig
-from cairn.dispatcher.repair import redaction, transcripts
+from cairn.dispatcher.repair import redaction, settings, transcripts
 from cairn.dispatcher.repair.client import RepairRunsClient
 from cairn.dispatcher.repair.config import ASCII_WHITESPACE, RepairState, load_state
 from cairn.dispatcher.repair.session_ids import valid_project_id
@@ -73,7 +79,8 @@ _failed_lock = threading.Lock()
 
 
 def start_repair_side(config: DispatchConfig) -> None:
-    """Start the housekeeping thread and return at once. Never raises."""
+    """Read the dispatcher's opt-in (Phase 3 spec 9.2), start the housekeeping thread and return at once. Never raises."""
+    settings.read_opt_in()  # once per process, before the thread starts; never raises
     try:
         threading.Thread(target=_housekeeping, args=(config,), name=THREAD_NAME, daemon=True).start()
     except Exception as exc:
@@ -88,6 +95,8 @@ def _housekeeping(config: DispatchConfig) -> None:
     client = RepairRunsClient(config.server)  # GET /projects and GET /projects/{id} only, without the token (8.6)
     try:
         while True:
+            # Phase 3 spec 9.2: GET /repair/settings with the opt-in only; never a request without it.
+            _guarded("settings_snapshot", settings.refresh_snapshot, client)
             _guarded("removal", remove_copies, config, client)
             if _STOP.wait(HOUSEKEEPING_INTERVAL_SECONDS):
                 return

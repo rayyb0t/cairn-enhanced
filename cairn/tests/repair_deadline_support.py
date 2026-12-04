@@ -34,7 +34,9 @@ def stand_in(
 ) -> list[str]:
     """The research's stand-in agent (bash, `<tag>-agent`): a plain child, a TERM-ignoring child and a setsid child,
     each with its stdio on /dev/null, optionally a child stopped with SIGSTOP; it prints `started`, then leaves on TERM
-    at once (leave=0.0), `leave` seconds after it, or never (leave=None: TERM ignored, set after the children start)."""
+    at once (leave=0.0), `leave` seconds after it, or never (leave=None: TERM ignored, set after the children start).
+    Its TERM trap ignores a second TERM first: with --sigcont, the TERM to the agent's group that follows the one to
+    the agent (as GNU timeout sends them) would otherwise cut the trap's sleep, and bash would print `Terminated`."""
     lines = []
     if "plain" in children:
         lines.append(f"(exec -a {tag}-plain sleep 300){QUIET} &")
@@ -47,7 +49,7 @@ def stand_in(
     if leave is None:
         lines.append("trap '' TERM")
     elif leave > 0:
-        lines.append(f"trap 'sleep {leave}; exit 143' TERM")
+        lines.append(f"trap 'trap \"\" TERM; sleep {leave}; exit 143' TERM")
     lines.append("echo started")
     lines.append("while :; do wait; done")
     return ["bash", "-c", "\n".join(lines), f"{tag}-agent"]

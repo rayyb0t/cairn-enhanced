@@ -27,10 +27,16 @@ a session or end call never stops the steps after it, and a configuration error 
 404 from a server without the repair router) stops this run's requests. An exception in a probe or in the
 end-of-run parse never stops them either, and neither does one from the run's CopySchedule, while it is built or
 run: that only ends the run's copies. No log line holds a session id, a token or a key.
+
+Phase 3 (spec 9.12): a run on the wrapper path (repair/deadline.py) has its DeadlineRun in deadline, set when its execute
+is built. Its register body adds ceiling_seconds and seal_margin_seconds, and its exit /end body applied_version, and
+deadline_overrun only after an overrun; once the register got its 2xx, the run's deadline thread starts (spec 9.9),
+guarded on its own. A forward-path run's bodies and steps are Phase 2's. The result of the execute is taken once.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -102,6 +108,7 @@ class ShadowRun:
         self.exited_monotonic: float | None = None
         self.result: ProcessResult | None = None
         self.outcome: str | None = None
+        self.deadline: Any = None  # the wrapper path's DeadlineRun (repair/deadline.py); None on the forward path
         # Kept by the reporter thread.
         self.session_id: str | None = None  # the id the server has accepted for this run
         self.register_body: dict[str, Any] | None = None  # the register body that got the 2xx
@@ -144,9 +151,10 @@ class ShadowRun:
         self.thread = thread
 
     def execute_finished(self, result: ProcessResult) -> None:
-        """communicate() has returned the execute process's result."""
+        """communicate() has returned the execute process's result; only the first result is taken."""
         with self._lock:
-            self.result = result
+            if self.result is None:
+                self.result = result
             if self.exited_monotonic is None:
                 self.exited_monotonic = time.monotonic()
         self.ended.set()
@@ -175,6 +183,7 @@ class ShadowRun:
             client = RepairRunsClient(self.config.server, token)
             if not self._register(client):
                 return
+            self._start_deadline(token)
             # Built through the same guard as its operations: if building it raises, the run has no copies, and its
             # session call, both /end calls and the outcome still follow.
             copies: transcripts.CopySchedule | None = self._copies(lambda: transcripts.CopySchedule(self, token))
@@ -240,6 +249,15 @@ class ShadowRun:
             self.session_id = seed
             self._log_session("argv")
         return True
+
+    def _start_deadline(self, token: str) -> None:
+        """Phase 3 spec 9.9: on the wrapper path, the run's deadline thread, started once the register got its 2xx and
+        guarded on its own, so that its failure only means no syncs and no seals."""
+        deadline = self.deadline
+        if deadline is None:
+            return
+        with contextlib.suppress(Exception):
+            deadline.start_sync(token)
 
     def _watch(
         self, client: RepairRunsClient, probe: OutputSessionProbe, copies: transcripts.CopySchedule | None
@@ -435,7 +453,7 @@ class ShadowRun:
     # Bodies (spec 8.6), with exact key sets. -----------------------------------------------------------------------
 
     def _register_body(self, session_id: str | None) -> dict[str, Any]:
-        return {
+        body: dict[str, Any] = {
             "project_id": self.project_id,
             "intent_id": self.intent_id,
             "worker": self.worker_name,
@@ -450,15 +468,21 @@ class ShadowRun:
                 "dispatcher_started_at": _wall_time(self.started_wall),
             },
         }
+        if self.deadline is not None:  # the wrapper path: ceiling_seconds and seal_margin_seconds (Phase 3 spec 9.12)
+            body.update(self.deadline.register_fields())
+        return body
 
     def _exit_body(self) -> dict[str, Any]:
         result = self.result
-        return {
+        body: dict[str, Any] = {
             "timed_out": None if result is None else did_timeout(result),
             "cancelled": None if result is None else result.cancelled,
             "returncode": None if result is None else result.returncode,
             "exited_seconds_ago": _seconds_ago(self.exited_monotonic),
         }
+        if self.deadline is not None:  # the wrapper path: applied_version, deadline_overrun (Phase 3 spec 9.12)
+            body.update(self.deadline.end_fields())
+        return body
 
 
 def _seconds_ago(moment: float | None) -> float:

@@ -1,4 +1,5 @@
-"""Phase 3 deadline wrapper tests P3W1-P3W15 in containers (spec 9.4, 17), on a real Docker daemon.
+"""Phase 3 deadline wrapper tests P3W1-P3W15 in containers (spec 9.4, 17), on a real Docker daemon, and the container
+cases of the dispatcher's tests P3D2-P3D4 and P3D7 (spec 9.5, 9.6, 9.8, 9.10; build step 7), at the end of this file.
 
 Skipped unless Docker answers and the images are present locally (nothing is pulled); required before merge. Each run
 is the container command of spec 9.5: the wrapper and its deadline file written with ContainerManager.write_text_file
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import os
 import re
 import threading
@@ -33,6 +35,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import docker
@@ -983,3 +986,330 @@ def test_p3w15_an_extension_to_the_last_allowed_deadline_ends_through_the_wrappe
     assert last + 4.9 <= ended.elapsed <= last + 6.2, ended.elapsed  # the 5 s grace, not the outer timer's 3 s
     assert ended.survivors == []
     assert_only_agent_output(ended)
+
+
+# --------------------------------------------------------------------------- P3D2-P3D4, P3D7: the dispatcher's build and
+# kill() in a container (build step 7). The run is built by repair/deadline.py's DeadlineBackend around the box's
+# ContainerManager, with no path choice, so that its budget can be seconds; the python3 check and the TERM helper use
+# the repair module's own Docker client (repair/transcripts.py), on the same daemon.
+
+
+@pytest.fixture
+def deadline_state(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    """Fresh once-per-process state of the repair module for one test."""
+    from repair_dispatcher_support import reset_repair_process_state
+
+    from cairn.dispatcher.repair import deadline, settings
+
+    reset_repair_process_state(monkeypatch)
+    monkeypatch.setattr(settings, "_PROCESS", settings._Process())
+    monkeypatch.setattr(deadline, "_PROCESS", deadline._Process())
+    caplog.set_level(logging.DEBUG, logger="cairn")
+    yield
+
+
+def wrapper_run(cli: str = "codex", interval: int = 60) -> Any:
+    """A ShadowRun in container mode whose reporter stops at once (its token file is missing: no request is sent)."""
+    from repair_dispatcher_runs import run_config
+
+    from cairn.dispatcher.repair.shadow import ShadowRun
+    from cairn.dispatcher.runtime.cancellation import TaskCancellation
+    from cairn.dispatcher.workers.registry import get_driver
+
+    config = run_config(cli, "http://127.0.0.1:9", Path("/nonexistent/repair.token"), Path("/nonexistent/copies"))
+    config.runtime.interval = interval
+    return ShadowRun(
+        run_id=uuid.uuid4().hex,
+        config=config,
+        project_id="proj_001",
+        intent_id="i001",
+        worker=config.workers[0],
+        execution="container",
+        driver=get_driver(cli, "container"),
+        backend=None,
+        cancellation=TaskCancellation(),
+    )
+
+
+def deadline_backend(box: Box, run: Any) -> Any:
+    from cairn.dispatcher.repair.client import SettingsSnapshot
+    from cairn.dispatcher.repair.deadline import DeadlineBackend
+
+    snapshot = SettingsSnapshot.model_validate(
+        {
+            "shadow": False,
+            "slice_seconds": 60,
+            "max_extensions_per_run": 1,
+            "max_extended_runs": 2,
+            "max_extensions_per_intent": 1,
+        }
+    )
+    return DeadlineBackend(BoxBackend(box), run, snapshot)
+
+
+class BoxBackend:
+    """The box's ContainerManager for one project: ensure_running and container_name give the box's container."""
+
+    def __init__(self, box: Box) -> None:
+        self.box = box
+
+    def ensure_running(self, project_id: str) -> str:
+        return self.box.name
+
+    def container_name(self, project_id: str) -> str:
+        return self.box.name
+
+    def write_text_file(self, *args: Any, **kwargs: Any) -> None:
+        self.box.manager.write_text_file(*args, **kwargs)
+
+    def build_exec_process(self, *args: Any, **kwargs: Any) -> Any:
+        return self.box.manager.build_exec_process(*args, **kwargs)
+
+
+class ApiSpy:
+    """The repair module's own Docker client, every exec it creates recorded."""
+
+    def __init__(self, api: Any) -> None:
+        self._api = api
+        self.execs: list[list[str]] = []
+
+    def exec_create(self, container: str, command: list[str], **kwargs: Any) -> Any:
+        self.execs.append(list(command))
+        return self._api.exec_create(container, command, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._api, name)
+
+
+@pytest.fixture
+def repair_api(monkeypatch: pytest.MonkeyPatch) -> Iterator[ApiSpy]:
+    from cairn.dispatcher.repair import deadline, transcripts
+
+    docker_client().close()  # skipped without a daemon
+    spy = ApiSpy(transcripts.docker_api())
+    monkeypatch.setattr(deadline, "_docker_api", lambda: spy)
+    yield spy
+
+
+def test_the_build(worker: Box, tag: str, deadline_state: None, repair_api: ApiSpy) -> None:
+    """P3D2's container case: `timeout -k 5s <ceiling>s python3 -I -S /tmp/cairn-repair/<run_id>/deadline_wrapper.py
+    --sigcont /tmp/cairn-repair/<run_id>/deadline <budget> -- <argv>`, the ceiling with its 30 s margin; note_execute
+    gets the original argv, so Claude Code's --session-id is registered; the run ends at its budget, 124."""
+    from cairn.dispatcher.repair.deadline import DeadlineProcess
+
+    run = wrapper_run("claudecode")
+    session = str(uuid.uuid4())
+    agent = [*simple_agent(tag), "--session-id", session, "--", "prompt"]
+    backend = deadline_backend(worker, run)
+    process = backend.build_exec_process(worker.name, {}, agent, timeout_seconds=2)
+    assert isinstance(process, DeadlineProcess)
+    folder = f"/tmp/cairn-repair/{run.run_id}"
+    ceiling = 2 + 1 * 60 + 0 + CEILING_MARGIN_SECONDS
+    assert process._inner.command == [
+        "timeout",
+        "-k",
+        "5s",
+        f"{ceiling}s",
+        "python3",
+        "-I",
+        "-S",
+        f"{folder}/deadline_wrapper.py",
+        "--sigcont",
+        f"{folder}/deadline",
+        "2",
+        "--",
+        *agent,
+    ]
+    assert (run.budget_seconds, run.argv_session) == (2, session)
+    began = time.monotonic()
+    process.start()
+    result = process.communicate(timeout=17)
+    elapsed = time.monotonic() - began
+    assert result.returncode == 124 and 1.95 <= elapsed <= 4.5, (result, elapsed)
+    assert result.stdout == STARTED
+    time.sleep(SETTLE_SECONDS)
+    assert worker.survivors(tag) == []
+    worker.kill_tagged(tag)
+
+
+def test_the_deadline_files(worker: Box, tag: str, deadline_state: None, repair_api: ApiSpy) -> None:
+    """P3D3's container case: the wrapper and the first line written through the real backend's write_text_file before
+    the build, root:root, 0644 under 0755 folders, which the image's user cannot change; the prompt marker stays the
+    path written before them."""
+    run = wrapper_run()
+    backend = deadline_backend(worker, run)
+    marker = f"/tmp/cairn-prompts/explore_execute-{uuid.uuid4().hex[:12]}/graph.yaml"
+    backend.write_text_file(worker.name, marker, "facts: []\n")
+    backend.build_exec_process(worker.name, {}, simple_agent(tag), timeout_seconds=2)
+    assert run.prompt_marker == marker
+    folder = f"/tmp/cairn-repair/{run.run_id}"
+    code, out = worker.root(
+        ["sh", "-c", f"stat -c '%n %U:%G %a' /tmp/cairn-repair {folder} {folder}/*; cat {folder}/deadline"]
+    )
+    assert code == 0, out
+    assert out.splitlines() == [
+        "/tmp/cairn-repair root:root 755",
+        f"{folder} root:root 755",
+        f"{folder}/deadline root:root 644",
+        f"{folder}/deadline_wrapper.py root:root 644",
+        "1 2 end",
+    ]
+    assert worker.root(["cat", f"{folder}/deadline_wrapper.py"])[1] == WRAPPER_SOURCE
+    assert worker.user(["sh", "-c", f"echo '2 999 end' > {folder}/deadline"])[0] != 0
+    assert worker.user(["rm", "-f", f"{folder}/deadline"])[0] != 0
+
+
+def test_the_python3_check(
+    tag: str, deadline_state: None, repair_api: ApiSpy, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P3D4's container case: the check passes in the worker image, once per container id; in a container without
+    python3, or with a python3 slower than the 10 s bound, the run takes the forward path, with one INFO line; a container
+    made again under the same name is checked again."""
+    from cairn.dispatcher.repair import deadline
+    from cairn.dispatcher.repair.deadline import DeadlineProcess
+
+    client = docker_client()
+    boxes: list[Box] = []
+    try:
+        ready = open_box(client, IMAGE, mounts())
+        boxes.append(ready)
+        for _ in range(2):
+            run = wrapper_run()
+            assert isinstance(
+                deadline_backend(ready, run).build_exec_process(ready.name, {}, simple_agent(tag), timeout_seconds=2),
+                DeadlineProcess,
+            )
+        checks = [command for command in repair_api.execs if command[0] == "python3"]
+        assert checks == [list(deadline.PYTHON3_CHECK)]
+        ready.close()
+        boxes.remove(ready)
+        again = Box.__new__(Box)  # the same name, a new container
+        again.client, again.image, again.name = client, IMAGE, ready.name
+        again.container = client.containers.run(
+            IMAGE,
+            ["sleep", "infinity"],
+            detach=True,
+            name=ready.name,
+            network_mode="none",
+            labels=LABEL,
+            volumes=mounts(),
+        )
+        again.manager = ready.manager
+        boxes.append(again)
+        run = wrapper_run()
+        assert isinstance(
+            deadline_backend(again, run).build_exec_process(again.name, {}, simple_agent(tag), timeout_seconds=2),
+            DeadlineProcess,
+        )
+        assert len([command for command in repair_api.execs if command[0] == "python3"]) == 2
+        caplog.clear()
+        bare = open_box(client, IMAGE, {}, python=False)  # no python3 in this replica without the mount
+        boxes.append(bare)
+        assert bare.user(["sh", "-c", "command -v python3"])[0] != 0
+        run = wrapper_run()
+        process = deadline_backend(bare, run).build_exec_process(bare.name, {}, simple_agent(tag), timeout_seconds=2)
+        assert run.deadline is None and not isinstance(process, DeadlineProcess)
+        assert process._inner.command == ["timeout", "-k", "5s", "2s", *simple_agent(tag)]  # Phase 2's exec
+        slow = open_box(client, IMAGE, {}, python=False)
+        boxes.append(slow)
+        assert (
+            slow.root(
+                [
+                    "sh",
+                    "-c",
+                    "printf '#!/bin/sh\\nsleep 30\\n' > /usr/local/bin/python3 && chmod 755 /usr/local/bin/python3",
+                ]
+            )[0]
+            == 0
+        )
+        run = wrapper_run()
+        began = time.monotonic()
+        process = deadline_backend(slow, run).build_exec_process(slow.name, {}, simple_agent(tag), timeout_seconds=2)
+        took = time.monotonic() - began
+        assert run.deadline is None and not isinstance(process, DeadlineProcess)
+        assert 9.5 <= took <= 13, took
+        not_used = [
+            record.args
+            for record in caplog.records
+            if record.msg == "repair deadline wrapper not used project=%s intent=%s run=%s reason=%s"
+        ]
+        assert [args[-1] for args in not_used] == ["no_python3"]  # once per process
+    finally:
+        for box in boxes:
+            box.close()
+
+
+def test_kill_writes_the_stop_line_first(
+    worker: Box, tag: str, deadline_state: None, repair_api: ApiSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3D7. A lost claim (a 409 heartbeat) on the wrapper path: the lease's kill() writes the stop line first, so the
+    wrapper ends the agent's group, KILL after the grace in every case, and exits 124, with only the setsid child left
+    and no helper exec needed (neither today's kill helper nor the fallback's TERM); the task releases with failed. A
+    kill() passed straight on (P3M2) would end only timeout and the wrapper and leave the agent running."""
+    from conftest import FakeClient, make_intent, make_project
+
+    from cairn.dispatcher.protocol.client import ApiResult
+    from cairn.dispatcher.repair import deadline
+    from cairn.dispatcher.runtime.cancellation import TaskCancellation
+    from cairn.dispatcher.tasks import explore as explore_task
+    from cairn.dispatcher.workers.base import DriverResult
+
+    helpers: list[str] = []
+    real_helper = ManagedProcess._run_kill_helper
+
+    def spy_helper(self: ManagedProcess, digest: str) -> Any:
+        helpers.append("kill")
+        return real_helper(self, digest)
+
+    real_term = deadline._send_term
+
+    def spy_term(*args: Any) -> bool:
+        helpers.append("term")
+        return real_term(*args)
+
+    monkeypatch.setattr(ManagedProcess, "_run_kill_helper", spy_helper)
+    monkeypatch.setattr(deadline, "_send_term", spy_term)
+
+    class StandInDriver:
+        def supports_conclude(self) -> bool:
+            return True
+
+        def prepare_session(self) -> None:
+            return None
+
+        def build_execute(self, worker_config: Any, prompt: str, session: Any) -> DriverResult:
+            return DriverResult(stand_in(tag, leave=0.0), session=None)
+
+        def extract_session(self, session: Any, stdout: str, stderr: str) -> Any:
+            return session
+
+    class LostClaim(FakeClient):
+        def __init__(self, project: Any) -> None:
+            super().__init__(project)
+            self.beats = 0
+
+        def heartbeat(self, *_args: Any) -> ApiResult:
+            self.beats += 1
+            return ApiResult(409, {"detail": "claim lost"})
+
+    monkeypatch.setattr(explore_task, "get_driver", lambda *_args, **_kwargs: StandInDriver())
+    run = wrapper_run(interval=2)  # the lease's first heartbeat, 409, comes 2 s into the run
+    run.config.tasks.explore.timeout = 30
+    backend = deadline_backend(worker, run)
+    intent = make_intent("i001")
+    client = LostClaim(make_project(intents=[intent]))
+    began = time.monotonic()
+    outcome = explore_task.run_explore_task(
+        run.config, client, backend, client.project, "facts: []\n", intent, run.worker, TaskCancellation()
+    )
+    elapsed = time.monotonic() - began
+    run.task_finished(outcome)
+    assert outcome == "failed"
+    assert client.released == [("proj_001", "i001", "w1")]
+    assert run.result is not None and run.result.returncode == 124, run.result
+    assert 2.0 <= elapsed <= 2 + 10.5, elapsed  # the stop line: read within 1 s, 5 s grace, Docker's end of stream
+    time.sleep(SETTLE_SECONDS)
+    assert worker.survivors(tag) == ["setsid"]
+    assert helpers == []
+    assert worker.root(["cat", f"/tmp/cairn-repair/{run.run_id}/deadline"])[1] == STOP_LINE
+    worker.kill_tagged(tag)
