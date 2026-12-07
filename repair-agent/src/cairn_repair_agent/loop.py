@@ -50,7 +50,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from . import judge
 from .config import AgentConfig, AgentSettings
+from .judge_decision import JudgeDecision
 from .model import Reviewer
 from .redact import ExactSecrets
 from .review import Deadlines, Poll, Review, ReviewEnvironment, Window, class_name, review_run, server_time, window_of
@@ -65,6 +67,9 @@ logger = logging.getLogger(__name__)
 
 FORGET_AFTER_SECONDS = 2 * 3600
 TOKEN_PAUSE_SECONDS = 60.0
+NA_INTERVAL_SECONDS = 900.0  # the Negative Audit sweep's cadence: at most one judgement per ~15 min (spec NA §9)
+NA_CANDIDATES_TIMEOUT_SECONDS = 10.0  # the per-sweep candidates GET, bounded so a slow server never stalls the poll
+NA_POST_TIMEOUT_SECONDS = 30.0
 POLL_RETRY_MAX_SECONDS = 15  # under the shortest open period, 17 s: floor(0.80 * 351) - floor(0.75 * 351)
 POST_RETRY_FIRST_SECONDS = 2.0
 POST_TIMEOUT_SECONDS = 30.0
@@ -165,6 +170,7 @@ class RepairAgent:
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         review_id: Callable[[], str] = new_review_id,
+        negative_audit_interval: float = NA_INTERVAL_SECONDS,
     ) -> None:
         self.config = config
         self.settings = settings
@@ -191,6 +197,12 @@ class RepairAgent:
         self._poll_failures = 0
         self._threads = threading.Semaphore(config.max_concurrent_reviews)
         self._stop: Stop | None = None  # the stop that run() was given: a poll it interrupts starts no review
+        # The Negative Audit sweep (spec NA §9): its cadence, its monotonic gate (0.0 fires on the first poll), the
+        # per-process set of intents already judged, and a count of judgements in flight (so shutdown waits for them).
+        self._na_interval = negative_audit_interval
+        self._na_next = 0.0
+        self._na_seen: set[tuple[str, str]] = set()
+        self._na_in_flight = 0
 
     @classmethod
     def from_started(cls, started: StartedAgent, **options: Any) -> RepairAgent:
@@ -232,6 +244,7 @@ class RepairAgent:
             if isinstance(run, Mapping):
                 self._consider(run, poll)
         self._forget(poll.mono_at_response)
+        self._maybe_negative_audit(poll)
         return self.config.poll_interval
 
     def _poll_failed(self, status: object, error: object = None) -> int:
@@ -258,7 +271,15 @@ class RepairAgent:
         at, runs = server_time(body.get("server_time")), body.get("runs")
         if at is None or not isinstance(runs, list):
             return None, None
-        return Poll(server_time=at, mono_at_response=mono, slice_seconds=body.get("slice_seconds")), runs
+        return (
+            Poll(
+                server_time=at,
+                mono_at_response=mono,
+                slice_seconds=body.get("slice_seconds"),
+                negative_audit=body.get("negative_audit"),
+            ),
+            runs,
+        )
 
     def _consider(self, run: Mapping[str, Any], poll: Poll) -> None:
         window = window_of(run)
@@ -302,6 +323,108 @@ class RepairAgent:
         with self._lock:
             for key in [key for key, at in self._done.items() if now - at > FORGET_AFTER_SECONDS]:
                 del self._done[key]
+
+    # --- the negative audit sweep (spec NA §9) ----------------------------------------------------------------------
+
+    def _maybe_negative_audit(self, poll: Poll) -> None:
+        """At most one judgement per `_na_interval`: a monotonic gate that advances whether or not a judgement starts,
+        so a quiet or busy sweep still waits the full interval. Inert when off (spec NA §11): the candidates endpoint
+        is called only when the poll's NA mode is `watch` or `live`. The chosen candidate is judged on a review thread
+        (the same `max_concurrent_reviews` semaphore), so the poll is never held by the model call."""
+        if self._stop is not None and self._stop.is_set():
+            return  # a stopping agent starts no judgement (a poll a signal interrupts, like a review)
+        now = self._monotonic()
+        with self._lock:
+            if now < self._na_next:
+                return
+            self._na_next = now + self._na_interval
+        if poll.negative_audit not in ("watch", "live"):
+            return  # off, or a poll without the field: no candidates call, no judge, no writes (spec NA §11)
+        try:
+            answer = self.server.list_negative_audit_candidates(timeout=NA_CANDIDATES_TIMEOUT_SECONDS)
+        except Exception as exc:  # a failed candidates call is logged and skipped, never the end of the loop
+            logger.warning("repair negative audit candidates failed status=error_%s", class_name(exc))
+            return
+        mode, candidates = judge.parse_candidates(answer)
+        if mode is None:  # off at the server now, or an answer not of §4's shape: nothing to do
+            return
+        with self._lock:
+            candidate = judge.choose(candidates, seen=self._na_seen, projects=self.settings.projects)
+            if candidate is None:
+                return
+            if not self._threads.acquire(blocking=False):
+                logger.info("repair negative audit deferred reason=review_threads_busy")
+                return  # every thread is busy with a review; the next sweep looks again
+            self._na_in_flight += 1
+        try:
+            threading.Thread(
+                target=self._run_na_job, args=(mode, candidate), name="repair-negative-audit", daemon=True
+            ).start()
+        except RuntimeError:  # no thread could be started: give the slot back, the next sweep tries again
+            with self._lock:
+                self._na_in_flight -= 1
+                self._threads.release()
+
+    def _run_na_job(self, mode: str, candidate: judge.Candidate) -> None:
+        """One judgement on its own daemon thread: judge the candidate, then (live) post the result or (watch, or
+        `--dry-run`) log it. A judged intent is marked seen so the sweep moves on; a failed live post is not, so the
+        next sweep retries it. Never ends the agent."""
+        try:
+            decision = judge.judge_candidate(candidate, self.environment)
+            seen = True
+            if decision is None:  # the judge could not decide: leave no flag (I7), but do not re-pick it this process
+                logger.info("repair negative audit no judgement intent=%s", candidate.intent_id)
+            elif mode == "live" and not self.dry_run:
+                seen = self._post_na(candidate, decision)
+            else:  # watch, or a live judgement under --dry-run: judge and log, write nothing (spec NA §10)
+                logger.info(
+                    "repair negative audit watch intent=%s is_negative=%s verdict=%s would_flag=%s",
+                    candidate.intent_id,
+                    decision.is_negative,
+                    decision.verdict,
+                    decision.is_negative and decision.verdict == "unearned",
+                )
+            if seen:
+                with self._lock:
+                    self._na_seen.add((candidate.project_id, candidate.intent_id))
+        except Exception as exc:  # never ends the agent; the judgement is lost and the intent stays in the pool
+            logger.error("repair negative audit failed intent=%s status=error_%s", candidate.intent_id, class_name(exc))
+        finally:
+            with self._lock:
+                self._na_in_flight -= 1
+                self._threads.release()
+                self._lock.notify_all()
+
+    def _post_na(self, candidate: judge.Candidate, decision: JudgeDecision) -> bool:
+        """Post one judge verdict to `POST /repair/negative-audit/result` (spec NA §7). True when it is recorded or
+        finally refused (so the sweep moves on); False only for a retryable failure (so the next sweep retries). The
+        server applies the caps and decides whether to hint; a recorded no-op (N=1 or a cap miss) is a success here."""
+        body = {
+            "project_id": candidate.project_id,
+            "intent_id": candidate.intent_id,
+            "run_id": candidate.run_id,
+            "is_negative": decision.is_negative,
+            "verdict": decision.verdict,
+            "gap": decision.gap,
+        }
+        answer = self.server.post_negative_audit_result(body, timeout=NA_POST_TIMEOUT_SECONDS)
+        status, code = answer.status, answer.code
+        if status in (200, 201):
+            state = answer.body.get("state") if isinstance(answer.body, Mapping) else None
+            hinted = answer.body.get("hinted") if isinstance(answer.body, Mapping) else None
+            logger.info(
+                "repair negative audit recorded intent=%s verdict=%s state=%s hinted=%s",
+                candidate.intent_id,
+                decision.verdict,
+                server_name(state),
+                "true" if hinted is True else "false",
+            )
+            return True
+        if status in (0, 408, 429) or 500 <= status <= 599:
+            logger.warning("repair negative audit post failed intent=%s status=%s", candidate.intent_id, status)
+            return False  # retryable: the next sweep re-picks and retries this intent
+        logger.info("repair negative audit post refused intent=%s status=%s code=%s", candidate.intent_id, status, server_name(code))
+        return True  # 409 (not live), 422 or any other status: final, do not retry
 
     # --- a review ---------------------------------------------------------------------------------------------------
 
@@ -377,12 +500,13 @@ class RepairAgent:
 
     def in_flight(self) -> int:
         with self._lock:
-            return len(self._in_flight)
+            return len(self._in_flight) + self._na_in_flight
 
     def wait_idle(self, timeout: float | None = None) -> bool:
-        """Wait until no review is in flight, or `timeout` seconds (real time) have passed; true when none is."""
+        """Wait until no review or Negative Audit judgement is in flight, or `timeout` seconds (real time) have passed;
+        true when none is."""
         with self._lock:
-            return self._lock.wait_for(lambda: not self._in_flight, timeout)
+            return self._lock.wait_for(lambda: not self._in_flight and self._na_in_flight == 0, timeout)
 
     def run(self, *, once: bool, stop: Stop) -> int:
         """Poll until `stop` is set (or once, with `once`), then wait for the reviews in flight: with `once`, until

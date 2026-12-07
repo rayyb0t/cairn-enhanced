@@ -82,7 +82,7 @@ CODE_MAX_CHARS = 256
 REMEMBERED_WRONG_CODES = 64
 REFUSAL_LOG_INTERVAL_SECONDS = 60.0
 # The fixed names of the protected actions, as the refusal line names them; never a path.
-ENDPOINTS = frozenset({"projects.repair", "projects.create", "projects.reviews"})
+ENDPOINTS = frozenset({"projects.repair", "projects.create", "projects.reviews", "projects.negative_audit"})
 
 # The answers, plain strings, as the dashboard's api() shows a detail.
 CODE_REQUIRED = "Owner code required"

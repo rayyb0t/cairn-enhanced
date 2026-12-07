@@ -48,6 +48,7 @@ import requests
 from urllib3.exceptions import DecodeError, ProtocolError, ReadTimeoutError
 from urllib3.exceptions import SSLError as Urllib3SSLError
 
+from . import judge_prompt
 from .config import ANTHROPIC_MESSAGES, ReviewerSettings
 from .digest import prompt_tokens_estimate
 from .prompt import DECISION_SCHEMA, chat_messages, messages_api_prompt
@@ -188,6 +189,27 @@ def request_body(reviewer: ReviewerSettings, digest_text: str) -> dict[str, Any]
         body["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": "repair_decision", "strict": True, "schema": DECISION_SCHEMA},
+        }
+    return body
+
+
+def judge_request_body(reviewer: ReviewerSettings, judge_text: str) -> dict[str, Any]:
+    """The request body for a Negative Audit judgement (spec §6): the same transport and parameters as `request_body`,
+    with the judge's system prompt and schema in place of the reviewer's. A sibling, not a new default, so
+    `request_body`'s continue/extend/detach bytes stay byte-identical (pinned by a test)."""
+    if reviewer.api_format == ANTHROPIC_MESSAGES:
+        system, messages = judge_prompt.messages_api_prompt(judge_text)
+        return {"model": reviewer.model, "max_tokens": reviewer.max_tokens, "system": system, "messages": messages}
+    body: dict[str, Any] = {
+        "model": reviewer.model,
+        "messages": judge_prompt.chat_messages(judge_text),
+        "max_tokens": reviewer.max_tokens,
+        "stream": False,
+    }
+    if reviewer.structured_output:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "negative_audit", "strict": True, "schema": judge_prompt.JUDGE_SCHEMA},
         }
     return body
 
@@ -525,11 +547,17 @@ class Reviewer:
     def settings(self) -> ReviewerSettings:
         return self.client.reviewer
 
-    def call(self, digest_text: str, *, run: str, deadline: float) -> ModelResult:
+    def call(
+        self, digest_text: str, *, run: str, deadline: float, body: dict[str, Any] | None = None
+    ) -> ModelResult:
         """At most `max_attempts` attempts, each with `min(timeout_seconds, time left)` and at least 10 s left before
-        `deadline` (the model deadline, `accept_until - 10 s`, on the monotonic clock), so none starts after it."""
+        `deadline` (the model deadline, `accept_until - 10 s`, on the monotonic clock), so none starts after it.
+
+        `body` overrides the request body: the Negative Audit judge passes `judge_request_body(...)` so the same
+        transport, retries and deadline serve the judgement; left None, the review body is built as before (byte for
+        byte), so the continue/extend/detach path is unchanged."""
         reviewer = self.client.reviewer
-        body = request_body(reviewer, digest_text)
+        body = request_body(reviewer, digest_text) if body is None else body
         prompt_est = prompt_tokens_estimate(digest_text)
         attempts = 0
         last: Exchange | None = None

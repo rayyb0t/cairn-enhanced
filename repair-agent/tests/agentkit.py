@@ -110,11 +110,15 @@ def run_view(
     }
 
 
-def poll_body(runs: list[dict[str, Any]], server_time: str | None = None) -> dict[str, Any]:
-    """An answer of GET /repair/runs (§6.3); its server time is the first run's elapsed time after its start."""
+def poll_body(
+    runs: list[dict[str, Any]], server_time: str | None = None, negative_audit: str | None = None
+) -> dict[str, Any]:
+    """An answer of GET /repair/runs (§6.3); its server time is the first run's elapsed time after its start. The
+    optional `negative_audit` is the Negative Audit sub-flag the poll carries (spec NA §2); the key is omitted when
+    None, so a poll looks exactly as it did before NA existed (the agent then reads it as off and sweeps nothing)."""
     if server_time is None:
         server_time = at(ELAPSED_AT_POLL)
-    return {
+    body = {
         "server_time": server_time,
         "shadow": True,
         "slice_seconds": 600,
@@ -129,6 +133,9 @@ def poll_body(runs: list[dict[str, Any]], server_time: str | None = None) -> dic
         "runs": runs,
         "next_cursor": None,
     }
+    if negative_audit is not None:
+        body["negative_audit"] = negative_audit
+    return body
 
 
 PROJECT_ANSWER = {
@@ -429,6 +436,11 @@ class CairnStub:
         self.polls: list[tuple[int, Any]] = []
         self.posts: list[tuple[int, Any] | tuple[int, Any, dict[str, str]]] = []
         self.project: tuple[int, Any] = (200, PROJECT_ANSWER)
+        # The Negative Audit (spec NA): the mode the poll and the candidates endpoint report (None ⇒ the key is absent,
+        # as before NA), the candidates the gather lists, and the scripted answers to result posts (the last repeats).
+        self.na_mode: str | None = None
+        self.na_candidates: list[dict[str, Any]] = []
+        self.na_results: list[tuple[int, Any]] = []
         self.requests: list[Recorded] = []
         self.post_gate: threading.Event | None = None
         stub = self
@@ -473,7 +485,18 @@ class CairnStub:
             if self.polls:
                 status, body = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
                 return status, body, {}
-            return 200, poll_body(self.runs, self.server_time), {}
+            return 200, poll_body(self.runs, self.server_time, self.na_mode), {}
+        if method == "GET" and path.split("?")[0] == "/repair/negative-audit/candidates":
+            mode = self.na_mode or "off"
+            listed = self.na_candidates if mode in ("watch", "live") else []
+            body = {"server_time": self.server_time or at(ELAPSED_AT_POLL), "negative_audit": mode, "candidates": listed}
+            return 200, body, {}
+        if method == "POST" and path.split("?")[0] == "/repair/negative-audit/result":
+            if self.na_results:
+                done = len(self.calls("POST", "/repair/negative-audit/result"))
+                answer = self.na_results[min(done, len(self.na_results)) - 1]
+                return answer[0], answer[1], {}
+            return 200, {"recorded": True, "state": "hinted", "hinted": True, "issue": None}, {}
         if method == "GET" and path.startswith("/projects/"):
             return self.project[0], self.project[1], {}
         if method == "POST" and path.startswith("/repair/runs/") and path.endswith("/reviews"):
@@ -489,6 +512,10 @@ class CairnStub:
 
     def posted(self) -> list[dict[str, Any]]:
         return [r.json() for r in self.calls("POST", "/repair/runs/")]
+
+    def na_posted(self) -> list[dict[str, Any]]:
+        """The bodies of the result posts the sweep made (spec NA §7)."""
+        return [r.json() for r in self.calls("POST", "/repair/negative-audit/result")]
 
     def close(self) -> None:
         self._server.shutdown()

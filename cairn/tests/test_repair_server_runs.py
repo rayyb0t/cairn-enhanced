@@ -708,11 +708,26 @@ def test_list_shows_only_live_runs_of_switched_on_projects_with_server_clock_tim
     _claim(api, on, on_claims)
     heartbeat(api, switched_off, "i001", "w5")
     listed = poll(api)
-    assert set(listed) == {"server_time", "shadow", "slice_seconds", "review_rules", "runs", "next_cursor"}
-    assert (listed["server_time"], listed["shadow"], listed["slice_seconds"], listed["next_cursor"]) == (
+    assert set(listed) == {
+        "server_time",
+        "shadow",
+        "slice_seconds",
+        "negative_audit",
+        "review_rules",
+        "runs",
+        "next_cursor",
+    }
+    assert (
+        listed["server_time"],
+        listed["shadow"],
+        listed["slice_seconds"],
+        listed["negative_audit"],
+        listed["next_cursor"],
+    ) == (
         at(600),
         True,
         600,
+        "off",
         None,
     )
     assert listed["review_rules"] == REVIEW_RULES

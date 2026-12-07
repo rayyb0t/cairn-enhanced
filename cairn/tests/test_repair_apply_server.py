@@ -643,9 +643,11 @@ def _migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     assert after["foreign_key_list(repair_runs)"] == RUNS_FOREIGN_KEYS
     assert after["foreign_key_list(repair_reviews)"] == REVIEWS_FOREIGN_KEYS
 
-    # Every row is intact; each run gains NULL, NULL, applied_version 1, NULL.
+    # Every row is intact; each run gains NULL, NULL, applied_version 1, NULL. The Negative Audit ledger is added as a
+    # new, empty table (spec NA 5) — the only table the migration adds.
     rows = _rows(path)
-    assert set(rows) == set(before)
+    assert set(rows) == set(before) | {"negative_audits"}
+    assert rows["negative_audits"] == []
     for name, old in before.items():
         expected = [(*row, None, None, 1, None) for row in old] if name == "repair_runs" else old
         assert rows[name] == expected, name
@@ -2342,8 +2344,19 @@ def test_new_routes_check_their_token_before_the_body(
     capture_repair_logs(caplog)
     monotonic = Monotonic()
     monkeypatch.setattr(repair_auth, "_monotonic", monotonic)
-    # ENDPOINTS holds both names, which each route declares as its check (spec 7, 7.10).
-    names = {"runs.list", "runs.get", "runs.review", "runs.register", "runs.end", "runs.sync", "runs.seal"}
+    # ENDPOINTS holds every role-gated name, which each route declares as its check (spec 7, 7.10); the Negative
+    # Audit adds two.
+    names = {
+        "runs.list",
+        "runs.get",
+        "runs.review",
+        "runs.register",
+        "runs.end",
+        "runs.sync",
+        "runs.seal",
+        "negative_audit.candidates",
+        "negative_audit.result",
+    }
     assert names == repair_auth.ENDPOINTS
     declared = {
         route.path: [repair_auth.requirement_of(depends.dependency) for depends in route.dependencies]
@@ -2414,7 +2427,7 @@ def test_new_routes_check_their_token_before_the_body(
 
 # --------------------------------------------------------------------------- P3S26: the response models
 
-# GET /repair/settings' keys in spec 7.6's order: Phase 2's ten, then Phase 3's four.
+# GET /repair/settings' keys in spec 7.6's order: Phase 2's ten, then Phase 3's four, then the Negative Audit mode.
 SETTINGS_KEYS = [
     "shadow",
     "slice_seconds",
@@ -2430,6 +2443,7 @@ SETTINGS_KEYS = [
     "apply_requested",
     "apply_blocked_by",
     "owner_code",
+    "negative_audit",
 ]
 REVIEW_ANSWER_KEYS = {"created", "mode", "applied", "review", "issue"}
 REVIEW_RECORD_KEYS = {"run_id", "window", "review_id", "source", "decision", "issue_id", "created_at"}
@@ -4092,6 +4106,7 @@ APPENDED_SETTINGS = {
     "apply_requested": False,
     "apply_blocked_by": None,
     "owner_code": "not_configured",
+    "negative_audit": "off",
 }
 
 
@@ -4130,13 +4145,16 @@ def _shadow_server(src: Path, work: Path) -> dict[str, Any]:
 
 
 def _without_phase3_fields(value: Any, stripped: list[str]) -> Any:
-    """`value` without the four fields of every run view in it, each checked to hold its shadow-mode value; `stripped`
-    gets one entry per run view.
+    """`value` without the four fields of every run view in it and the poll's Negative Audit mode, each checked to
+    hold its shadow-mode value; `stripped` gets one entry per run view.
     """
     if isinstance(value, list):
         return [_without_phase3_fields(item, stripped) for item in value]
     if not isinstance(value, dict):
         return value
+    if "negative_audit" in value and "runs" in value:  # the poll's NA mode; shadow runs with NA off (spec NA 11)
+        assert value["negative_audit"] == "off", value
+        value = {key: item for key, item in value.items() if key != "negative_audit"}
     if {"run_id", "budget_seconds", "deadline_at", "version", "window"} <= set(value):
         assert {name: value.get(name, "missing") for name in RUN_VIEW_FIELDS} == RUN_VIEW_FIELDS, value
         stripped.append(value["run_id"])
@@ -4150,8 +4168,8 @@ def test_shadow_mode_answers_equal_phase2(tmp_path: Path) -> None:
     base = _shadow_server(base_src, tmp_path / "base-run")
     tree = _shadow_server(REPO / "cairn" / "src", tmp_path / "tree-run")
 
-    # The same calls, with the same statuses and bodies, but for Phase 3's additions (spec 2.2's table, row 2): the
-    # settings' four appended keys and the run views' four fields.
+    # The same calls, with the same statuses and bodies, but for Phase 3's additions (spec 2.2's table, row 2) and the
+    # Negative Audit: the settings' five appended keys, the poll's NA mode, and the run views' four fields.
     assert [call[:2] for call in tree["calls"]] == [call[:2] for call in base["calls"]]
     stripped: list[str] = []
     settings_answers = 0
@@ -4162,7 +4180,7 @@ def test_shadow_mode_answers_equal_phase2(tmp_path: Path) -> None:
             assert tree_text == base_text, label
             continue
         if label == "settings":
-            assert list(tree_body)[-4:] == list(APPENDED_SETTINGS), tree_body
+            assert list(tree_body)[-5:] == list(APPENDED_SETTINGS), tree_body
             assert {key: tree_body.pop(key) for key in APPENDED_SETTINGS} == APPENDED_SETTINGS
             settings_answers += 1
         tree_body = _without_phase3_fields(tree_body, stripped)
@@ -4187,7 +4205,9 @@ def test_shadow_mode_answers_equal_phase2(tmp_path: Path) -> None:
     # The same rows in every table of both databases, but for repair_runs' four columns: NULL, NULL, 1 and 600.
     for name in ("script", "repair"):
         tree_tables, base_tables = tree["databases"][name], base["databases"][name]
-        assert set(tree_tables) == set(base_tables), name
+        # The tree adds the NA ledger as a new table; in shadow/watch nothing is written, so it is empty (spec NA 11).
+        assert set(tree_tables) == set(base_tables) | {"negative_audits"}, name
+        assert tree_tables["negative_audits"]["rows"] == [], name
         for table_name, base_table in base_tables.items():
             tree_table = tree_tables[table_name]
             if table_name != "repair_runs":

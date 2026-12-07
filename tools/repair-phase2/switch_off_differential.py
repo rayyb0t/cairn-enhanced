@@ -11,10 +11,11 @@ layer) and against this tree, each in its own process with the same fake clock, 
   rows       every row of every table the base has (projects on the base's columns), with this tree's extra
              column projects.repair_enabled 0 on every row and its repair tables empty.
   sql        every statement the endpoints run, as SQLite's trace callback reports it, apart from the one
-             expected difference, the cascade of repair_runs' foreign key (spec 4.2): SQLite reports the
+             expected difference, the cascade of the repair tables' foreign keys (spec 4.2): SQLite reports the
              deleting statement again at the start of each cascade program, so `DELETE FROM projects WHERE id = ...`
-             appears once more for each intent it deletes (the repair_runs program) and once more for each run it
-             deletes (the repair_reviews program), and reopen's `DELETE FROM intents ...` once more. Exactly those
+             appears twice more for each intent it deletes (the repair_runs and negative_audits programs) and once
+             more for each run it deletes (the repair_reviews program), and reopen's `DELETE FROM intents ...` twice
+             more. Exactly those
              repetitions are removed, counted from the rows before each call; every other line is compared as is.
 
 It also checks the upgrade path once: this tree's server, started on a copy of the database file the base run
@@ -69,7 +70,7 @@ CHILD_TIMEOUT_SECONDS = 600
 
 SWITCH_COLUMN = "repair_enabled"
 SWITCH_COLUMN_INFO = ["INTEGER", 1, "0", 0]  # (type, notnull, dflt_value, pk)
-REPAIR_TABLES = ("repair_runs", "repair_reviews")
+REPAIR_TABLES = ("repair_runs", "repair_reviews", "negative_audits")
 PROJECT_KEYS = frozenset({"id", "title", "status", "bootstrap_enabled", "created_at"})
 SWITCH_FALSE = b',"repair_enabled":false'
 CASCADE_PROJECT_DELETE = re.compile(r"DELETE FROM projects WHERE id = '([^']*)'")
@@ -325,19 +326,23 @@ def compare_responses(name: str, base: list[dict], tree: list[dict]) -> Section:
 
 
 def _expected_repetitions(statement: str, base_census: dict, tree_census: dict) -> int:
-    """How many more times this tree's trace repeats a deleting statement: one per intent and run it deletes."""
+    """How many more times this tree's trace repeats a deleting statement. Two repair tables hang off intents with
+    ON DELETE CASCADE, repair_runs and negative_audits, so SQLite runs a cascade program for each of them once per
+    intent it deletes and re-reports the statement at each program's start: two extra per intent. repair_reviews
+    hangs off repair_runs, so one more per run it deletes. (The base already has intent_issues off intents; that
+    count is in at_base and cancels out.)"""
     match = CASCADE_PROJECT_DELETE.fullmatch(statement)
     if match:
         project_id = match.group(1)
         intents = len(base_census["intents"].get(project_id, []))
         runs = sum(tree_census["runs"].get(project_id, {}).values())
-        return intents + runs
+        return 2 * intents + runs
     match = CASCADE_INTENT_DELETE.fullmatch(statement)
     if match:
         intent_id, project_id = match.groups()
         intents = 1 if intent_id in base_census["intents"].get(project_id, []) else 0
         runs = tree_census["runs"].get(project_id, {}).get(intent_id, 0)
-        return intents + runs
+        return 2 * intents + runs
     return 0
 
 
@@ -370,7 +375,8 @@ def compare_sql(name: str, base: list[dict], tree: list[dict], *, cascade: bool)
             if in_tree != at_base + expected:
                 section.problem(
                     f"{_label(index, b)}: {line!r} is reported {in_tree} times, expected {at_base + expected}:"
-                    f" {at_base} as at the base and {expected} cascade repetitions (one per intent and run it deletes)"
+                    f" {at_base} as at the base and {expected} cascade repetitions"
+                    " (repair_runs and negative_audits per intent, repair_reviews per run)"
                 )
             # Remove only repetitions the tree has beyond the base's count, so a shortfall is not hidden.
             allowance[line] = max(0, min(expected, in_tree - at_base))

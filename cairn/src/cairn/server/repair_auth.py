@@ -51,7 +51,20 @@ MAX_TOKEN_FILE_BYTES = 65536
 ASCII_WHITESPACE = " \t\n\r\x0b\x0c"
 AUTH_FAILURE_LOG_INTERVAL_SECONDS = 60.0
 # The fixed names of the protected routes, as a failed authentication logs them.
-ENDPOINTS = frozenset({"runs.list", "runs.get", "runs.review", "runs.register", "runs.end", "runs.sync", "runs.seal"})
+ENDPOINTS = frozenset(
+    {
+        "runs.list",
+        "runs.get",
+        "runs.review",
+        "runs.register",
+        "runs.end",
+        "runs.sync",
+        "runs.seal",
+        # Negative Audit (v1), agent-token gated like the review path (spec 4, 7).
+        "negative_audit.candidates",
+        "negative_audit.result",
+    }
+)
 
 # The clock of the failure log's rate limit. A module attribute, so that a test can move it.
 _monotonic: Callable[[], float] = time.monotonic

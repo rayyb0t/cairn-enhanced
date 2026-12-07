@@ -110,6 +110,7 @@ APPENDED = {
     "apply_requested": False,
     "apply_blocked_by": None,
     "owner_code": "not_configured",
+    "negative_audit": "off",
 }
 KEY_ORDER = [*PHASE2_SETTINGS, *APPENDED]
 APPLY_LINE = (

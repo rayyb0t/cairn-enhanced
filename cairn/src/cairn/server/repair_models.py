@@ -21,6 +21,7 @@ from cairn.server.repair import (
     EVIDENCE_MAX_CHARS,
     EVIDENCE_MAX_ITEMS,
     MODEL_MAX_CHARS,
+    NA_GAP_MAX_CHARS,
     NEXT_STEP_MAX_CHARS,
     RAW_OUTPUT_MAX_CHARS,
     REASON_MAX_CHARS,
@@ -28,7 +29,7 @@ from cairn.server.repair import (
     replace_lone_surrogates,
 )
 from cairn.server.repair_owner import OwnerState
-from cairn.server.repair_settings import BlockedBy
+from cairn.server.repair_settings import BlockedBy, NegativeAuditMode
 
 # The largest budget, and so the bound of every number that enters time arithmetic.
 MAX_SECONDS = 604800
@@ -383,6 +384,7 @@ class RunListResponse(BaseModel):
     server_time: str
     shadow: bool
     slice_seconds: int
+    negative_audit: NegativeAuditMode = "off"  # the NA sub-flag, read from the poll so the agent sweeps only when on (spec NA 2, 11)
     review_rules: ReviewRules
     runs: list[RunView]
     next_cursor: str | None = None
@@ -460,3 +462,88 @@ class RepairSettingsView(BaseModel):
     apply_requested: bool
     apply_blocked_by: BlockedBy | None = None
     owner_code: OwnerState
+    negative_audit: NegativeAuditMode = "off"
+
+
+# --------------------------------------------------------------------------- negative audit (v1)
+
+
+class NegativeAuditCandidate(BaseModel):
+    """One concluded intent the sweep may judge (GET /repair/negative-audit/candidates). Structural fields only: the
+    agent resolves the conclusion/scope texts and the transcript itself. ``downstream_count`` 0 means the produced fact
+    is a graph leaf (a likely dead-end negative) — an ordering signal, never a filter.
+    """
+
+    project_id: str
+    intent_id: str
+    description: str
+    from_: list[str] = Field(alias="from")
+    to_fact_id: str | None = None
+    run_id: str | None = None
+    cli_type: str | None = None
+    downstream_count: int
+    created_at: str
+    concluded_at: str | None = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class NegativeAuditCandidatesResponse(BaseModel):
+    server_time: str
+    negative_audit: NegativeAuditMode
+    candidates: list[NegativeAuditCandidate]
+
+
+class NegativeAuditResultRequest(_RepairRequest):
+    """POST /repair/negative-audit/result (agent token): the judge's verdict for one concluded intent. A ledger row is
+    written (and a hint, when unearned) only in live mode and only under the caps; watch mode writes nothing.
+    """
+
+    project_id: str = Field(min_length=1, max_length=128)
+    intent_id: str = Field(min_length=1, max_length=128)
+    run_id: str | None = Field(default=None, max_length=64)
+    is_negative: bool
+    verdict: Literal["earned", "unearned", "inconclusive"]
+    gap: str | None = Field(default=None, max_length=NA_GAP_MAX_CHARS)
+
+    SCALAR_FIELDS: ClassVar[tuple[str, ...]] = ("is_negative",)
+
+    @field_validator("is_negative", mode="before")
+    @classmethod
+    def is_negative_not_an_array_or_object(cls, value: Any) -> Any:
+        # Before _RepairRequest's surrogate pass, which a field's own validator precedes; a JSON array/object for a
+        # scalar field is refused rather than coerced.
+        return refuse_array_or_object(value, "bool_type")
+
+    @field_validator("run_id")
+    @classmethod
+    def run_id_well_formed(cls, value: str | None) -> str | None:
+        if value is not None and not valid_run_id(value):
+            raise ValueError("invalid run id")
+        return value
+
+    @model_validator(mode="after")
+    def gap_required_for_unearned(self) -> NegativeAuditResultRequest:
+        # An "unearned" verdict is the only one that writes a hint, and a hint without its gap note is useless; the
+        # judge must supply the gap. "earned"/"inconclusive" never carry one.
+        if self.verdict == "unearned" and not (self.gap and self.gap.strip()):
+            raise ValueError("an unearned verdict must carry a gap")
+        return self
+
+
+class NegativeAuditResultResponse(BaseModel):
+    recorded: bool
+    state: str
+    hinted: bool
+    issue: IntentIssue | None = None
+
+
+class NegativeAuditClearRequest(_RepairRequest):
+    """POST /repair/negative-audit/clear (owner token): clear an open hint, freeing its per-project/global slot."""
+
+    project_id: str = Field(min_length=1, max_length=128)
+    intent_id: str = Field(min_length=1, max_length=128)
+
+
+class NegativeAuditClearResponse(BaseModel):
+    cleared: bool

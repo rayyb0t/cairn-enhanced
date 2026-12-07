@@ -47,6 +47,7 @@ class StubAgent(loop.RepairAgent):
     def __init__(self, wait: float, on_poll: Callable[[int], None]) -> None:  # no server, no model, no review
         self._lock = threading.Condition()
         self._in_flight = set()
+        self._na_in_flight = 0  # the negative audit sweep's in-flight count, which in_flight/wait_idle read
         self.wait = wait
         self.on_poll = on_poll
         self.polls = 0

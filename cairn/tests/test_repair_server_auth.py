@@ -219,6 +219,7 @@ SETTINGS = {
     "apply_requested": False,
     "apply_blocked_by": None,
     "owner_code": "not_configured",
+    "negative_audit": "off",
 }
 
 
@@ -634,7 +635,7 @@ def test_error_shapes(api: TestClient, clock: Clock) -> None:
     assert app.user_middleware == []
 
     # The routes the repair router adds, and the app serves: the seven run endpoints, the switch, the owner's review
-    # details and the settings.
+    # details, the settings, and the three Negative Audit endpoints (candidates, result, clear).
     added = {(route.path, tuple(sorted(route.methods))) for route in repair_router.router.routes}
     assert added == {
         ("/repair/runs/{run_id}", ("PUT",)),
@@ -647,6 +648,9 @@ def test_error_shapes(api: TestClient, clock: Clock) -> None:
         ("/projects/{project_id}/repair", ("PUT",)),
         ("/projects/{project_id}/repair/reviews", ("GET",)),
         ("/repair/settings", ("GET",)),
+        ("/repair/negative-audit/candidates", ("GET",)),
+        ("/repair/negative-audit/result", ("POST",)),
+        ("/repair/negative-audit/clear", ("POST",)),
     }
     served = app.openapi()["paths"]
     for path, methods in added:

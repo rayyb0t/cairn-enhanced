@@ -46,6 +46,7 @@ from cairn.server.repair import (
     MAX_SEAL_MARGIN_SECONDS,
     MIN_SEAL_MARGIN_SECONDS,
     agent_last_seen,
+    clear_negative_audit,
     current_window,
     end_open_run,
     end_run,
@@ -56,11 +57,13 @@ from cairn.server.repair import (
     live_runs,
     log_after_commit,
     loggable_name,
+    negative_audit_candidates,
     parse_time,
     raise_applied_version,
     recompute_apply_status,
     record_agent_poll,
     record_agent_review,
+    record_negative_audit,
     repair_lapse_seconds,
     replace_lone_surrogates,
     review_body,
@@ -86,6 +89,11 @@ from cairn.server.repair_auth import (
 )
 from cairn.server.repair_models import (
     MAX_SECONDS,
+    NegativeAuditCandidatesResponse,
+    NegativeAuditClearRequest,
+    NegativeAuditClearResponse,
+    NegativeAuditResultRequest,
+    NegativeAuditResultResponse,
     RepairSettingsView,
     ReviewDetailsResponse,
     ReviewRequest,
@@ -566,6 +574,7 @@ def list_runs(
         "server_time": format_time(now),
         "shadow": settings.shadow,
         "slice_seconds": settings.slice_seconds,
+        "negative_audit": settings.negative_audit_mode,
         "review_rules": review_rules(),
         "runs": views,
         "next_cursor": next_cursor,
@@ -784,4 +793,77 @@ def get_repair_settings() -> dict[str, Any]:
         "apply_requested": settings.apply_requested,
         "apply_blocked_by": settings.apply_blocked_by,
         "owner_code": repair_owner.state(),
+        "negative_audit": settings.negative_audit_mode,
     }
+
+
+# --------------------------------------------------------------------------- negative audit (v1)
+
+
+@router.get(
+    "/repair/negative-audit/candidates",
+    response_model=NegativeAuditCandidatesResponse,
+    dependencies=[Depends(require_agent("negative_audit.candidates"))],
+)
+def list_negative_audit_candidates() -> dict[str, Any]:
+    """The concluded intents the Negative Audit may judge (spec 4): read-only, no sweep. Empty unless NA is watch/live;
+    each candidate carries structural ordering proxies only, never a negative-vs-finding verdict.
+    """
+    now = server_now()
+    mode = repair_settings.current().negative_audit_mode
+    if mode == "off":
+        return {"server_time": format_time(now), "negative_audit": "off", "candidates": []}
+    with db.get_conn() as conn:
+        conn.execute("BEGIN")  # one read-only snapshot; the NA pool is independent of the run sweep
+        candidates = negative_audit_candidates(conn)
+    return {"server_time": format_time(now), "negative_audit": mode, "candidates": candidates}
+
+
+@router.post(
+    "/repair/negative-audit/result",
+    response_model=NegativeAuditResultResponse,
+    dependencies=[Depends(require_agent("negative_audit.result"))],
+)
+def post_negative_audit_result(body: NegativeAuditResultRequest) -> dict[str, Any]:
+    """Record one judge verdict (spec 7). Live mode only: in watch/off the agent never calls this, and the server
+    refuses it so a misconfiguration is visible. The ledger write, the caps and the optional hint are atomic (one
+    BEGIN IMMEDIATE); an N=1 or cap miss is a recorded no-op, not an error.
+    """
+    if repair_settings.current().negative_audit_mode != "live":
+        raise repair_error(409, "negative_audit_not_live", "the negative audit is not in live mode")
+    now = format_time(server_now())
+    with immediate_transaction() as conn:
+        return record_negative_audit(
+            conn,
+            project_id=body.project_id,
+            intent_id=body.intent_id,
+            run_id=body.run_id,
+            verdict=body.verdict,
+            is_negative=body.is_negative,
+            gap=body.gap,
+            now=now,
+        )
+
+
+def _owner_for_negative_audit(request: Request) -> None:
+    """The owner check of the Negative Audit clear action (spec 8): a `def` dependency, so FastAPI runs it, and the
+    slow check it may make, in its threadpool, never on the event loop. Not registered with repair_auth, so
+    RepairRoute's async pre-check never calls it. With no owner code configured the action is open, as the Repair
+    switch is; with one it is checked first, before the body is used and before the transaction opens.
+    """
+    repair_owner.require_owner(request, "projects.negative_audit")
+
+
+@router.post(
+    "/repair/negative-audit/clear",
+    response_model=NegativeAuditClearResponse,
+    dependencies=[Depends(_owner_for_negative_audit)],
+)
+def post_negative_audit_clear(body: NegativeAuditClearRequest, request: Request) -> dict[str, Any]:
+    """Clear an open NA hint (spec 8), owner-gated. Frees the per-project and global slots; N=1 is preserved, so the
+    intent is never re-audited. Clearing a row that is not an open hint reports cleared=false.
+    """
+    now = format_time(server_now())
+    with immediate_transaction() as conn:
+        cleared = clear_negative_audit(conn, project_id=body.project_id, intent_id=body.intent_id, now=now)
+    return {"cleared": cleared}

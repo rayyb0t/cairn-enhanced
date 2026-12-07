@@ -883,6 +883,24 @@ LOG_FORMATS = [
     "repair agent token rejected status=%s",
     "repair review rejected as invalid run=%s fields=%s",
     "repair review failed run=%s window=%s status=%s",
+    # The Negative Audit sweep and judge (spec NA §9, §11): the whole repair layer keeps the "repair " log prefix.
+    "repair negative audit candidates failed status=error_%s",
+    "repair negative audit deferred reason=review_threads_busy",
+    "repair negative audit no judgement intent=%s",
+    "repair negative audit watch intent=%s is_negative=%s verdict=%s would_flag=%s",
+    "repair negative audit failed intent=%s status=error_%s",
+    "repair negative audit recorded intent=%s verdict=%s state=%s hinted=%s",
+    "repair negative audit post failed intent=%s status=%s",
+    "repair negative audit post refused intent=%s status=%s code=%s",
+    "repair negative audit judge started project=%s intent=%s run=%s cli=%s downstream=%s",
+    "repair negative audit judged intent=%s is_negative=%s verdict=%s confidence=%s truncated=%s",
+    "repair negative audit judge no decision intent=%s fallback=%s cause=%s",
+    "repair negative audit judge model error intent=%s error=%s",
+    "repair negative audit judge invalid output intent=%s cause=%s",
+    "repair negative audit judge not valid intent=%s error=%s",
+    "repair negative audit project read failed project=%s error=%s",
+    "repair negative audit transcript read failed run=%s error=%s",
+    "repair negative audit transcript parse failed run=%s error=%s",
 ]
 FORMAT_RULES = [re.compile(re.escape(fmt).replace("%s", r"\S+")) for fmt in LOG_FORMATS]
 REASON_TEXT = "The listing is advancing and needs one more slice to finish its last directory."

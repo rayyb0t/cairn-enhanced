@@ -38,11 +38,16 @@ LOG = logging.getLogger("cairn.server.repair")
 
 BlockedBy = Literal["bad_setting", "tokens_not_configured", "owner_code_not_configured", "owner_code_unusable"]
 
+# Negative Audit (v1): the sub-flag's three states. See docs/specs/negative-audit.md.
+NegativeAuditMode = Literal["off", "watch", "live"]
+
 APPLY_VARIABLE = "CAIRN_REPAIR_APPLY"
 SLICE_VARIABLE = "CAIRN_REPAIR_SLICE_SECONDS"
 MAX_EXTENSIONS_PER_RUN_VARIABLE = "CAIRN_REPAIR_MAX_EXTENSIONS_PER_RUN"
 MAX_EXTENDED_RUNS_VARIABLE = "CAIRN_REPAIR_MAX_EXTENDED_RUNS"
 MAX_EXTENSIONS_PER_INTENT_VARIABLE = "CAIRN_REPAIR_MAX_EXTENSIONS_PER_INTENT"
+# Negative Audit (v1): unset/other = off, "watch" = judge + log only (no writes), "live" = write hints (needs apply mode).
+NEGATIVE_AUDIT_VARIABLE = "CAIRN_REPAIR_NEGATIVE_AUDIT"
 
 # The defaults (O9): a slice of 15 minutes, one extension per run, two extended runs at once, one extension per intent
 # over all its attempts.
@@ -72,6 +77,8 @@ class RepairSettings:
     max_extensions_per_run: int = DEFAULT_MAX_EXTENSIONS_PER_RUN
     max_extended_runs: int = DEFAULT_MAX_EXTENDED_RUNS
     max_extensions_per_intent: int = DEFAULT_MAX_EXTENSIONS_PER_INTENT
+    # Negative Audit (v1): what the sub-flag requested; the mode in force is negative_audit_mode.
+    negative_audit_requested: NegativeAuditMode = "off"
 
     @property
     def apply_mode(self) -> bool:
@@ -96,6 +103,15 @@ class RepairSettings:
     @property
     def effective_max_extensions_per_intent(self) -> int:
         return self.effective(self.max_extensions_per_intent)
+
+    @property
+    def negative_audit_mode(self) -> NegativeAuditMode:
+        """The Negative Audit mode in force: a requested "live" runs as "watch" until apply mode is on (as a requested
+        extension does nothing in shadow), so a hint is never written outside apply mode.
+        """
+        if self.negative_audit_requested == "live":
+            return "live" if self.apply_mode else "watch"
+        return self.negative_audit_requested
 
 
 class _SettingsState:
@@ -134,7 +150,20 @@ def _blocked_by(rejected: bool) -> BlockedBy | None:
     return None
 
 
-def _install(requested: bool, values: Mapping[str, str | int | None]) -> None:
+def _negative_audit_requested(raw: str | int | None) -> NegativeAuditMode:
+    """The Negative Audit sub-flag: exactly "watch" or "live" enable it; anything else (unset, "0", "off", garbage) is
+    off, as the apply flag reads anything but "1" as not requested.
+    """
+    if raw == "watch":
+        return "watch"
+    if raw == "live":
+        return "live"
+    return "off"
+
+
+def _install(
+    requested: bool, values: Mapping[str, str | int | None], negative_audit: NegativeAuditMode = "off"
+) -> None:
     fields: dict[str, int] = {}
     rejected = False
     for name, field, low, high, default in INTEGER_SETTINGS:
@@ -146,7 +175,10 @@ def _install(requested: bool, values: Mapping[str, str | int | None]) -> None:
             value = default
         fields[field] = value
     settings = RepairSettings(
-        apply_requested=requested, apply_blocked_by=_blocked_by(rejected) if requested else None, **fields
+        apply_requested=requested,
+        apply_blocked_by=_blocked_by(rejected) if requested else None,
+        negative_audit_requested=negative_audit,
+        **fields,
     )
     with _STATE.lock:
         _STATE.settings = settings
@@ -161,6 +193,10 @@ def _install(requested: bool, values: Mapping[str, str | int | None]) -> None:
             settings.max_extended_runs,
             settings.max_extensions_per_intent,
         )
+    if negative_audit == "live" and not settings.apply_mode:
+        LOG.warning("repair negative audit live requested but apply mode off reason=running_watch")
+    if settings.negative_audit_mode != "off":
+        LOG.info("repair negative audit mode=%s", settings.negative_audit_mode)
 
 
 def load(environ: Mapping[str, str] | None = None) -> None:
@@ -172,7 +208,11 @@ def load(environ: Mapping[str, str] | None = None) -> None:
         if _STATE.configured:
             return
     env = os.environ if environ is None else environ
-    _install(env.get(APPLY_VARIABLE) == "1", {name: env.get(name) for name, *_rest in INTEGER_SETTINGS})
+    _install(
+        env.get(APPLY_VARIABLE) == "1",
+        {name: env.get(name) for name, *_rest in INTEGER_SETTINGS},
+        negative_audit=_negative_audit_requested(env.get(NEGATIVE_AUDIT_VARIABLE)),
+    )
 
 
 def configure(
@@ -182,6 +222,7 @@ def configure(
     max_extensions_per_run: int = DEFAULT_MAX_EXTENSIONS_PER_RUN,
     max_extended_runs: int = DEFAULT_MAX_EXTENDED_RUNS,
     max_extensions_per_intent: int = DEFAULT_MAX_EXTENSIONS_PER_INTENT,
+    negative_audit: NegativeAuditMode = "off",
     owner_code_hash: str | None = None,
 ) -> None:
     """Install the settings and the owner code for tests, with the checks of the startup read: as if the server
@@ -197,6 +238,7 @@ def configure(
             MAX_EXTENDED_RUNS_VARIABLE: max_extended_runs,
             MAX_EXTENSIONS_PER_INTENT_VARIABLE: max_extensions_per_intent,
         },
+        negative_audit=negative_audit,
     )
 
 

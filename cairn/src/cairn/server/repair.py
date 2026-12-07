@@ -54,6 +54,14 @@ RowLike = Mapping[str, Any] | sqlite3.Row
 
 # The kind of the intent issue that shows a review, or the server's not-reviewed record, on the intent's node.
 REPAIR_REVIEW = "repair_review"
+# Negative Audit (v1): the intent_issues kind for an NA hint, and the open-hint caps (spec 7, I8). See
+# docs/specs/negative-audit.md. The worst case ever is NA_GLOBAL_OPEN_CAP open advisory flags system-wide.
+NEGATIVE_AUDIT = "negative_audit"
+NA_PER_PROJECT_OPEN_CAP = 1
+NA_GLOBAL_OPEN_CAP = 2
+# The gap note an NA hint carries, bounded so an unbounded model answer cannot bloat the issue detail (spec 3.2).
+# repair_models imports this (the DIGEST_MAX_CHARS direction); repair.py must not import repair_models (circular).
+NA_GAP_MAX_CHARS = 2000
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 # The review clock. Reported to the agent in GET /repair/runs and GET /repair/settings, so it hardcodes none.
@@ -803,6 +811,202 @@ def _insert_issue(
     if issue_id is None:
         raise sqlite3.DatabaseError(f"the {kind} issue was stored without an id")
     return issue_id
+
+
+# --------------------------------------------------------------------------- negative audit (v1)
+#
+# An additive, repair-owned layer that re-examines concluded intents and, for a negative whose coverage the AI judge
+# finds unearned, attaches one advisory hint. It reuses the Repair gates (apply mode, the per-project switch, the owner
+# code) and writes only its own `negative_audits` ledger and `intent_issues` rows — never a core table. The structural
+# steps here read counts and graph shape only (I5/I6); the negative-vs-finding and earned-vs-unearned judgement is the
+# agent's, never a rule in this file. See docs/specs/negative-audit.md.
+
+_NA_CANDIDATES_SQL = (
+    "SELECT i.project_id AS project_id, i.id AS intent_id, i.description AS description,"
+    " i.to_fact_id AS to_fact_id, i.worker AS cli_type, i.created_at AS created_at, i.concluded_at AS concluded_at,"
+    " (SELECT COUNT(*) FROM intent_sources s WHERE s.project_id = i.project_id AND s.fact_id = i.to_fact_id)"
+    " AS downstream_count,"
+    " (SELECT r.run_id FROM repair_runs r WHERE r.project_id = i.project_id AND r.intent_id = i.id"
+    " ORDER BY r.registered_at DESC, r.run_id DESC LIMIT 1) AS run_id"
+    " FROM intents i JOIN projects p ON p.id = i.project_id"
+    " LEFT JOIN negative_audits na ON na.project_id = i.project_id AND na.intent_id = i.id"
+    " WHERE p.status = 'active' AND p.repair_enabled != 0"
+    " AND i.to_fact_id IS NOT NULL AND i.to_fact_id != 'goal'"
+    " AND na.intent_id IS NULL"
+    " ORDER BY i.project_id, i.created_at, i.id"
+)
+
+_NA_SOURCES_SQL = (
+    "SELECT s.project_id AS project_id, s.intent_id AS intent_id, s.fact_id AS fact_id"
+    " FROM intent_sources s"
+    " JOIN intents i ON i.id = s.intent_id AND i.project_id = s.project_id"
+    " JOIN projects p ON p.id = s.project_id"
+    " LEFT JOIN negative_audits na ON na.project_id = s.project_id AND na.intent_id = s.intent_id"
+    " WHERE p.status = 'active' AND p.repair_enabled != 0"
+    " AND i.to_fact_id IS NOT NULL AND i.to_fact_id != 'goal'"
+    " AND na.intent_id IS NULL"
+    " ORDER BY s.project_id, s.intent_id, s.fact_id"
+)
+
+
+def negative_audit_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Concluded intents eligible for a Negative Audit: of an active project whose Repair switch is on, excluding the
+    completion intent (to_fact_id 'goal') and any intent already in the `negative_audits` ledger (N=1). Read-only.
+
+    Each row carries structural ordering proxies only — no worker output is read as a rule (I5/I6): `downstream_count`
+    (0 ⇒ the produced fact is a graph leaf, a likelier dead-end negative), the intent's `worker` (so the agent knows
+    which transcript parser applies), the newest repair `run_id` for the intent if any (to find a transcript copy), and
+    the age. The goal (`description`), the produced-fact id and the source-fact ids (`from`) are returned so the agent
+    can ground the judge; negative-ness itself is the judge's call, never this query's.
+    """
+    rows = conn.execute(_NA_CANDIDATES_SQL).fetchall()
+    if not rows:
+        return []
+    sources: dict[tuple[str, str], list[str]] = {}
+    for source in conn.execute(_NA_SOURCES_SQL).fetchall():
+        sources.setdefault((source["project_id"], source["intent_id"]), []).append(source["fact_id"])
+    return [
+        {
+            "project_id": row["project_id"],
+            "intent_id": row["intent_id"],
+            "description": row["description"],
+            "from": sources.get((row["project_id"], row["intent_id"]), []),
+            "to_fact_id": row["to_fact_id"],
+            "run_id": row["run_id"],
+            "cli_type": row["cli_type"],
+            "downstream_count": row["downstream_count"],
+            "created_at": row["created_at"],
+            "concluded_at": row["concluded_at"],
+        }
+        for row in rows
+    ]
+
+
+def _negative_audit_blocked(conn: sqlite3.Connection, project_id: str, intent_id: str) -> bool:
+    """Whether a Negative Audit write for this intent must be a no-op: NA not live, the project gone / not active /
+    switch off, the intent gone / not a concluded non-completion intent, or the intent already audited (N=1). Read in
+    the caller's BEGIN IMMEDIATE transaction, so this decision and the write that follows are atomic.
+    """
+    if repair_settings.current().negative_audit_mode != "live":
+        return True
+    project = conn.execute("SELECT status, repair_enabled FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if project is None or project["status"] != "active" or not bool(project["repair_enabled"]):
+        return True
+    intent = conn.execute(
+        "SELECT to_fact_id FROM intents WHERE id = ? AND project_id = ?", (intent_id, project_id)
+    ).fetchone()
+    if intent is None or intent["to_fact_id"] is None or intent["to_fact_id"] == "goal":
+        return True
+    audited = conn.execute(
+        "SELECT 1 FROM negative_audits WHERE project_id = ? AND intent_id = ?", (project_id, intent_id)
+    ).fetchone()
+    return audited is not None
+
+
+def _negative_audit_slot_free(conn: sqlite3.Connection, project_id: str) -> bool:
+    """Whether a new open NA hint fits the caps (spec 7, I8): no open hint in this project yet, and fewer than the
+    global ceiling open across all projects. Counted in the caller's BEGIN IMMEDIATE transaction, so two sweeps can
+    never both take the last slot.
+    """
+    per_project = conn.execute(
+        "SELECT COUNT(*) FROM negative_audits WHERE project_id = ? AND state = 'hinted'", (project_id,)
+    ).fetchone()[0]
+    if per_project >= NA_PER_PROJECT_OPEN_CAP:
+        return False
+    total = conn.execute("SELECT COUNT(*) FROM negative_audits WHERE state = 'hinted'").fetchone()[0]
+    return total < NA_GLOBAL_OPEN_CAP
+
+
+def record_negative_audit(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    intent_id: str,
+    run_id: str | None,
+    verdict: str,
+    is_negative: bool,
+    gap: str | None,
+    now: str,
+) -> dict[str, Any]:
+    """Record the judge's verdict for one concluded intent in the caller's BEGIN IMMEDIATE transaction (spec 7). Live
+    mode only; the gates and N=1 are re-checked here, so two sweeps can never both pass a cap. Writes the
+    `negative_audits` ledger row and, for an unearned negative that wins a free per-project and global slot, one
+    `intent_issues` hint (kind `negative_audit`). A cap miss is not an error: the intent is recorded as `inconclusive`,
+    so N=1 still advances and the pool drains, simply without a hint this round. A reported finding (is_negative false)
+    is always `earned` — never hinted (trust positives, I7) — whatever the verdict field says.
+    """
+    if _negative_audit_blocked(conn, project_id, intent_id):
+        return {"recorded": False, "state": "", "hinted": False, "issue": None}
+
+    state = {"earned": "earned", "unearned": "hinted", "inconclusive": "inconclusive"}.get(verdict, "inconclusive")
+    if not is_negative:
+        state = "earned"
+    issue: dict[str, Any] | None = None
+    issue_id: int | None = None
+    gap_note = gap.strip()[:NA_GAP_MAX_CHARS] if (gap and gap.strip()) else None
+
+    if state == "hinted":
+        if gap_note is None or not _negative_audit_slot_free(conn, project_id):
+            state = "inconclusive"  # no gap, or no free slot: record without a hint so the pool still drains
+        else:
+            detail = {"verdict": "suspected", "gap": gap_note}
+            issue_id = _insert_issue(
+                conn,
+                {"project_id": project_id, "intent_id": intent_id, "run_id": run_id},
+                detail,
+                now,
+                kind=NEGATIVE_AUDIT,
+            )
+            issue = {
+                "id": issue_id,
+                "kind": NEGATIVE_AUDIT,
+                "run_id": run_id,
+                "detail": detail,
+                "created_at": now,
+                "updated_at": now,
+            }
+
+    conn.execute(
+        "INSERT INTO negative_audits"
+        " (project_id, intent_id, state, verdict, gap, issue_id, run_id, mode, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, 'live', ?, ?)",
+        (
+            project_id,
+            intent_id,
+            state,
+            verdict,
+            gap_note if state == "hinted" else None,
+            issue_id,
+            run_id,
+            now,
+            now,
+        ),
+    )
+    return {"recorded": True, "state": state, "hinted": state == "hinted", "issue": issue}
+
+
+def clear_negative_audit(conn: sqlite3.Connection, *, project_id: str, intent_id: str, now: str) -> bool:
+    """Owner action (spec 8): clear an open NA hint. Deletes the linked `intent_issues` row (the badge disappears) and
+    marks the ledger row `cleared`, which frees the per-project and global slots for the next sweep. N=1 is preserved —
+    the cleared row stays, so the intent is never re-audited. Only an open ('hinted') row is cleared; returns whether a
+    row was cleared. Runs in the caller's BEGIN IMMEDIATE transaction.
+    """
+    row = conn.execute(
+        "SELECT issue_id, state FROM negative_audits WHERE project_id = ? AND intent_id = ?", (project_id, intent_id)
+    ).fetchone()
+    if row is None or row["state"] != "hinted":
+        return False
+    if row["issue_id"] is not None:
+        conn.execute(
+            "DELETE FROM intent_issues WHERE id = ? AND project_id = ? AND kind = ?",
+            (row["issue_id"], project_id, NEGATIVE_AUDIT),
+        )
+    conn.execute(
+        "UPDATE negative_audits SET state = 'cleared', issue_id = NULL, gap = NULL, updated_at = ?"
+        " WHERE project_id = ? AND intent_id = ?",
+        (now, project_id, intent_id),
+    )
+    return True
 
 
 def _record_not_reviewed(

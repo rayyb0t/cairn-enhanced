@@ -114,6 +114,15 @@ class RepairServerClient:
     def post_review(self, run_id: str, body: dict[str, Any], *, timeout: float | None = None) -> ServerAnswer:
         return self._request("POST", f"/repair/runs/{_run_segment(run_id)}/reviews", json_body=body, timeout=timeout)
 
+    def list_negative_audit_candidates(self, *, timeout: float | None = None) -> ServerAnswer:
+        """GET /repair/negative-audit/candidates (spec §4): the concluded intents the sweep may judge. Read-only."""
+        return self._request("GET", "/repair/negative-audit/candidates", timeout=timeout)
+
+    def post_negative_audit_result(self, body: dict[str, Any], *, timeout: float | None = None) -> ServerAnswer:
+        """POST /repair/negative-audit/result (spec §7): one judge verdict. Live mode only; the server refuses it
+        otherwise, and the caps and N=1 are the server's."""
+        return self._request("POST", "/repair/negative-audit/result", json_body=body, timeout=timeout)
+
     def _request(
         self,
         method: str,

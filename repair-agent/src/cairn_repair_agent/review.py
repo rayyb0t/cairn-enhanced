@@ -75,6 +75,7 @@ class Poll:
     server_time: datetime
     mono_at_response: float
     slice_seconds: Any
+    negative_audit: str | None = None  # the NA sub-flag the poll carries (spec NA §2); None when the poll omits it
 
     def mono(self, at: datetime) -> float:
         return self.mono_at_response + (at - self.server_time).total_seconds()

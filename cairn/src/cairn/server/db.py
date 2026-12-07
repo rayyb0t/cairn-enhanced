@@ -147,6 +147,26 @@ CREATE TABLE IF NOT EXISTS repair_reviews (
     created_at TEXT NOT NULL,
     PRIMARY KEY (run_id, window_no)
 );
+
+-- Negative Audit (v1): the per-intent audit ledger (N=1) and the open-hint slots. Additive and repair-owned; core
+-- Cairn never reads it. A row is deleted with its intent (project delete / reopen cascade), as repair_runs is. See
+-- docs/specs/negative-audit.md.
+CREATE TABLE IF NOT EXISTS negative_audits (
+    project_id TEXT NOT NULL,
+    intent_id TEXT NOT NULL,
+    state TEXT NOT NULL,                         -- earned | inconclusive | hinted | cleared
+    verdict TEXT,                                -- the judge's short verdict code
+    gap TEXT,                                    -- the gap note (set when hinted); mirrored into the issue detail
+    issue_id INTEGER,                            -- intent_issues.id of the written hint; NULL unless hinted
+    run_id TEXT,                                 -- repair_runs.run_id whose transcript was judged; NULL if none
+    mode TEXT NOT NULL,                          -- always 'live' (watch mode writes nothing here)
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, intent_id),
+    FOREIGN KEY (intent_id, project_id) REFERENCES intents(id, project_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS negative_audits_open ON negative_audits (project_id, state);
 """
 
 
