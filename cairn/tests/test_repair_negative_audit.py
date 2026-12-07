@@ -102,8 +102,8 @@ def add_intent(
 
 def add_run(project_id: str, intent_id: str, run_id: str, *, registered_at: str, cli_type: str = "claudecode") -> None:
     """A minimal historical repair_runs row (ended, so successive runs of one intent do not collide on the open-run
-    unique index). The gather surfaces the newest run's id (by registered_at, then run_id); the candidate's cli_type
-    comes from the intent's own worker, not this row."""
+    unique index). The gather surfaces the newest run's id (by registered_at, then run_id) AND that same run's
+    cli_type; both come from this row, not from the intent's `worker` claim."""
     execute(
         "INSERT INTO repair_runs"
         " (run_id, project_id, intent_id, worker, cli_type, execution, budget_seconds, started_at, deadline_at,"
@@ -207,8 +207,9 @@ def test_candidates_off_is_empty_and_reads_nothing(client: TestClient) -> None:
 
 def test_candidates_watch_lists_eligible_and_excludes_the_rest(client: TestClient) -> None:
     """NAC2: watch mode lists the concluded, non-completion intents of active switched-on projects, and excludes the
-    still-running intent, the completion intent ('goal'), an already-audited intent (N=1), a stopped project and a
-    switch-off project. Ordering is (project_id, created_at, id); each row carries structural fields only."""
+    still-running intent, the completion intent ('goal') and a seed-fact producer ('origin') per spec 4, an
+    already-audited intent (N=1), a stopped project and a switch-off project. Ordering is (project_id, created_at, id);
+    each row carries structural fields only."""
     set_mode(negative_audit="watch")
     p = add_project("proj_001")
     add_fact(p, "f001")
@@ -219,6 +220,7 @@ def test_candidates_watch_lists_eligible_and_excludes_the_rest(client: TestClien
     add_intent(p, "i004", to_fact_id="goal", sources=("origin",), created_at="2026-01-01T00:00:04Z")  # completion
     add_intent(p, "i005", to_fact_id="f009", created_at="2026-01-01T00:00:05Z")  # already audited (below)
     add_ledger(p, "i005", state="earned")
+    add_intent(p, "i006", to_fact_id="origin", created_at="2026-01-01T00:00:06Z")  # seed-fact producer (spec 4)
 
     stopped = add_project("proj_002", status="stopped")
     add_intent(stopped, "i001", to_fact_id="f001")
@@ -240,21 +242,29 @@ def test_candidates_watch_lists_eligible_and_excludes_the_rest(client: TestClien
 
 
 def test_candidates_surface_newest_run_and_cli_type(client: TestClient) -> None:
-    """NAC3: a candidate carries the newest repair run's id and the intent's worker as cli_type, so the agent can find
-    a transcript copy and pick the right parser. With no run, both are null."""
+    """NAC3: a candidate carries the newest repair run's id AND that same run's cli_type, so the agent can find a
+    transcript copy and pick the right parser. cli_type is a property of the run, not the intent's `worker` claim
+    (a role name like 'reasoner'/'explorer'), so the workers here are deliberately non-CLI names. With no run, both
+    run_id and cli_type are null."""
     set_mode(negative_audit="live")
     p = add_project("proj_001")
-    add_intent(p, "i001", to_fact_id="f001", worker="claudecode")
-    add_intent(p, "i002", to_fact_id="f002", worker="codex")
-    add_run(p, "i001", "run-older", registered_at="2026-01-01T00:00:02Z")
-    add_run(p, "i001", "run-newer", registered_at="2026-01-01T00:00:04Z")
+    add_intent(p, "i001", to_fact_id="f001", worker="primary")
+    add_intent(p, "i002", to_fact_id="f002", worker="recon-agent")
+    add_intent(p, "i003", to_fact_id="f003", worker="explorer")
+    # i001: two runs — the candidate takes the newest run's id and cli_type (as one row).
+    add_run(p, "i001", "run-older", registered_at="2026-01-01T00:00:02Z", cli_type="codex")
+    add_run(p, "i001", "run-newer", registered_at="2026-01-01T00:00:04Z", cli_type="claudecode")
+    add_run(p, "i002", "run-cdx", registered_at="2026-01-01T00:00:02Z", cli_type="codex")
+    # i003: no run at all.
 
     body = candidates(client)
     assert body["negative_audit"] == "live"
     by_id = {c["intent_id"]: c for c in body["candidates"]}
-    assert by_id["i001"]["run_id"] == "run-newer"  # the most recently registered run of the intent
+    # run_id and cli_type both come from the SAME newest run — never from the worker claim ('primary').
+    assert by_id["i001"]["run_id"] == "run-newer"
     assert by_id["i001"]["cli_type"] == "claudecode"
-    assert by_id["i002"]["run_id"] is None and by_id["i002"]["cli_type"] == "codex"
+    assert by_id["i002"]["run_id"] == "run-cdx" and by_id["i002"]["cli_type"] == "codex"
+    assert by_id["i003"]["run_id"] is None and by_id["i003"]["cli_type"] is None
 
 
 # --------------------------------------------------------------------------- the verdict ledger (NA §7)
@@ -398,7 +408,8 @@ def test_result_global_open_hint_cap(client: TestClient) -> None:
 
 def test_result_blocked_when_gates_shut_or_intent_ineligible(client: TestClient) -> None:
     """NAR10: even in live mode a verdict is a no-op when the project's switch is off, the project is not active, the
-    intent is gone, still running, or the completion intent. Nothing is written."""
+    intent is gone, still running, the completion intent, or a seed-fact producer ('origin', spec 4). Nothing is
+    written."""
     set_mode(negative_audit="live")
     switched_off = add_project("proj_off", repair=False)
     add_intent(switched_off, "i001", to_fact_id="f001")
@@ -407,6 +418,7 @@ def test_result_blocked_when_gates_shut_or_intent_ineligible(client: TestClient)
     live = add_project("proj_live")
     add_intent(live, "i_running", to_fact_id=None, concluded_at=None)
     add_intent(live, "i_goal", to_fact_id="goal")
+    add_intent(live, "i_origin", to_fact_id="origin")
 
     cases = [
         ("proj_off", "i001"),
@@ -414,6 +426,7 @@ def test_result_blocked_when_gates_shut_or_intent_ineligible(client: TestClient)
         ("proj_live", "i_missing"),
         ("proj_live", "i_running"),
         ("proj_live", "i_goal"),
+        ("proj_live", "i_origin"),
     ]
     for project_id, intent_id in cases:
         answer = result(client, project_id, intent_id, gap="would-be gap")

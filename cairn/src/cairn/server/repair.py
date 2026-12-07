@@ -823,15 +823,17 @@ def _insert_issue(
 
 _NA_CANDIDATES_SQL = (
     "SELECT i.project_id AS project_id, i.id AS intent_id, i.description AS description,"
-    " i.to_fact_id AS to_fact_id, i.worker AS cli_type, i.created_at AS created_at, i.concluded_at AS concluded_at,"
+    " i.to_fact_id AS to_fact_id, i.created_at AS created_at, i.concluded_at AS concluded_at,"
     " (SELECT COUNT(*) FROM intent_sources s WHERE s.project_id = i.project_id AND s.fact_id = i.to_fact_id)"
     " AS downstream_count,"
     " (SELECT r.run_id FROM repair_runs r WHERE r.project_id = i.project_id AND r.intent_id = i.id"
-    " ORDER BY r.registered_at DESC, r.run_id DESC LIMIT 1) AS run_id"
+    " ORDER BY r.registered_at DESC, r.run_id DESC LIMIT 1) AS run_id,"
+    " (SELECT r.cli_type FROM repair_runs r WHERE r.project_id = i.project_id AND r.intent_id = i.id"
+    " ORDER BY r.registered_at DESC, r.run_id DESC LIMIT 1) AS cli_type"
     " FROM intents i JOIN projects p ON p.id = i.project_id"
     " LEFT JOIN negative_audits na ON na.project_id = i.project_id AND na.intent_id = i.id"
     " WHERE p.status = 'active' AND p.repair_enabled != 0"
-    " AND i.to_fact_id IS NOT NULL AND i.to_fact_id != 'goal'"
+    " AND i.to_fact_id IS NOT NULL AND i.to_fact_id NOT IN ('goal', 'origin')"
     " AND na.intent_id IS NULL"
     " ORDER BY i.project_id, i.created_at, i.id"
 )
@@ -843,7 +845,7 @@ _NA_SOURCES_SQL = (
     " JOIN projects p ON p.id = s.project_id"
     " LEFT JOIN negative_audits na ON na.project_id = s.project_id AND na.intent_id = s.intent_id"
     " WHERE p.status = 'active' AND p.repair_enabled != 0"
-    " AND i.to_fact_id IS NOT NULL AND i.to_fact_id != 'goal'"
+    " AND i.to_fact_id IS NOT NULL AND i.to_fact_id NOT IN ('goal', 'origin')"
     " AND na.intent_id IS NULL"
     " ORDER BY s.project_id, s.intent_id, s.fact_id"
 )
@@ -851,13 +853,15 @@ _NA_SOURCES_SQL = (
 
 def negative_audit_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Concluded intents eligible for a Negative Audit: of an active project whose Repair switch is on, excluding the
-    completion intent (to_fact_id 'goal') and any intent already in the `negative_audits` ledger (N=1). Read-only.
+    completion intent and seed facts (to_fact_id 'goal'/'origin', spec 4) and any intent already in the
+    `negative_audits` ledger (N=1). Read-only.
 
     Each row carries structural ordering proxies only — no worker output is read as a rule (I5/I6): `downstream_count`
-    (0 ⇒ the produced fact is a graph leaf, a likelier dead-end negative), the intent's `worker` (so the agent knows
-    which transcript parser applies), the newest repair `run_id` for the intent if any (to find a transcript copy), and
-    the age. The goal (`description`), the produced-fact id and the source-fact ids (`from`) are returned so the agent
-    can ground the judge; negative-ness itself is the judge's call, never this query's.
+    (0 ⇒ the produced fact is a graph leaf, a likelier dead-end negative), the newest repair `run_id` for the intent if
+    any (to find a transcript copy) and that same run's `cli_type` (so the agent knows which transcript parser applies —
+    a property of the run, not of the intent's `worker` claim), and the age. The goal (`description`), the produced-fact
+    id and the source-fact ids (`from`) are returned so the agent can ground the judge; negative-ness itself is the
+    judge's call, never this query's.
     """
     rows = conn.execute(_NA_CANDIDATES_SQL).fetchall()
     if not rows:
@@ -884,8 +888,8 @@ def negative_audit_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 def _negative_audit_blocked(conn: sqlite3.Connection, project_id: str, intent_id: str) -> bool:
     """Whether a Negative Audit write for this intent must be a no-op: NA not live, the project gone / not active /
-    switch off, the intent gone / not a concluded non-completion intent, or the intent already audited (N=1). Read in
-    the caller's BEGIN IMMEDIATE transaction, so this decision and the write that follows are atomic.
+    switch off, the intent gone / not a concluded intent that produced a non-seed fact, or the intent already audited
+    (N=1). Read in the caller's BEGIN IMMEDIATE transaction, so this decision and the write that follows are atomic.
     """
     if repair_settings.current().negative_audit_mode != "live":
         return True
@@ -895,7 +899,7 @@ def _negative_audit_blocked(conn: sqlite3.Connection, project_id: str, intent_id
     intent = conn.execute(
         "SELECT to_fact_id FROM intents WHERE id = ? AND project_id = ?", (intent_id, project_id)
     ).fetchone()
-    if intent is None or intent["to_fact_id"] is None or intent["to_fact_id"] == "goal":
+    if intent is None or intent["to_fact_id"] is None or intent["to_fact_id"] in ("goal", "origin"):
         return True
     audited = conn.execute(
         "SELECT 1 FROM negative_audits WHERE project_id = ? AND intent_id = ?", (project_id, intent_id)
